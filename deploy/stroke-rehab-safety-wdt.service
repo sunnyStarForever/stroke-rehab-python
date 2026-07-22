@@ -1,0 +1,17 @@
+[Unit]
+Description=Stroke Rehab Safety Heartbeat Supervisor (dry-run by default)
+After=multi-user.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/stroke-rehab-safety-validation/python_version
+ExecStart=/usr/bin/python3 /opt/stroke-rehab-safety-validation/python_version/deploy/safety_wdt_service.py --socket /tmp/stroke-rehab-safety.sock --timeout 5
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target

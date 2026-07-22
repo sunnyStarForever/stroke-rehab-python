@@ -1,0 +1,81 @@
+{
+  "total": 8,
+  "passed": 8,
+  "failed": 0,
+  "traceability_gaps": [],
+  "closed_loop": true,
+  "results": [
+    {
+      "test_id": "FI-01",
+      "name": "RGB/深度帧停滞",
+      "risk_id": "RISK-01",
+      "result": "PASS",
+      "reason": "RISK-01",
+      "data_source": "simulated",
+      "wrong_scores_written": 0
+    },
+    {
+      "test_id": "FI-02",
+      "name": "采集工作线程停滞",
+      "risk_id": "RISK-02",
+      "result": "PASS",
+      "reason": "RISK-02",
+      "data_source": "simulated",
+      "wrong_scores_written": 0
+    },
+    {
+      "test_id": "FI-03",
+      "name": "姿态无效/连续复用",
+      "risk_id": "RISK-03",
+      "result": "PASS",
+      "reason": "RISK-03",
+      "data_source": "simulated",
+      "wrong_scores_written": 0
+    },
+    {
+      "test_id": "FI-04",
+      "name": "评分进程无响应",
+      "risk_id": "RISK-04",
+      "result": "PASS",
+      "reason": "RISK-04",
+      "data_source": "simulated",
+      "wrong_scores_written": 0
+    },
+    {
+      "test_id": "FI-05",
+      "name": "记录写入失败/磁盘不足",
+      "risk_id": "RISK-05",
+      "result": "PASS",
+      "reason": "RISK-05",
+      "data_source": "simulated",
+      "wrong_scores_written": 0
+    },
+    {
+      "test_id": "FI-06",
+      "name": "SCMI 临界高温",
+      "risk_id": "RISK-06",
+      "result": "PASS",
+      "reason": "RISK-06",
+      "data_source": "simulated",
+      "wrong_scores_written": 0
+    },
+    {
+      "test_id": "FI-07",
+      "name": "SCMI 持续低频并伴随姿态过期",
+      "risk_id": "RISK-07",
+      "result": "PASS",
+      "reason": "RISK-07",
+      "data_source": "simulated",
+      "wrong_scores_written": 0
+    },
+    {
+      "test_id": "FI-08",
+      "name": "应用心跳丢失（WDT dry-run）",
+      "risk_id": "RISK-08",
+      "result": "PASS",
+      "reason": "WDT_FEED_STOPPED",
+      "data_source": "dry-run",
+      "wrong_scores_written": 0
+    }
+  ]
+}

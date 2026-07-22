@@ -1,0 +1,9 @@
+﻿requirement_id,risk_id,control_id,module,test_id,result,evidence,closure
+REQ-SAFE-01,RISK-01,CTRL-01,rehab_engine.safety,FI-01,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED
+REQ-SAFE-01,RISK-02,CTRL-02,rehab_engine.safety,FI-02,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED
+REQ-SAFE-02,RISK-03,CTRL-03,rehab_engine.safety,FI-03,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED
+REQ-SAFE-03,RISK-04,CTRL-04,rehab_engine.safety,FI-04,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED
+REQ-SAFE-04,RISK-05,CTRL-05,rehab_engine.safety,FI-05,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED
+REQ-PLAT-01,RISK-06,CTRL-06,rehab_engine.safety,FI-06,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED
+REQ-PLAT-01,RISK-07,CTRL-07,rehab_engine.safety,FI-07,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED
+REQ-WDT-01,RISK-08,CTRL-08,rehab_engine.safety,FI-08,PASS,safety-events.jsonl; screenshot-overview.html; screenshot-detail.html,CLOSED

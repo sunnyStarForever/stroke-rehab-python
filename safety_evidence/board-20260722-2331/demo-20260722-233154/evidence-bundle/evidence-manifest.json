@@ -1,0 +1,90 @@
+{
+  "template_version": 1,
+  "files": [
+    {
+      "name": "01-normal.png",
+      "sha256": "e077712f6f0f371d0e004ba673a84cb3905de6417216a65a7a63ed4798206afd",
+      "bytes": 47034
+    },
+    {
+      "name": "02-anomaly-detected.png",
+      "sha256": "bc6c783ba33263bbad66892f84e5c0aec7e557ac6d9cc804a99ec72d7322d80a",
+      "bytes": 49508
+    },
+    {
+      "name": "03-safe-paused.png",
+      "sha256": "9f58e821f314f7f927de6486d72a1993076a545dd47086c43ba7625e3ffa8fb2",
+      "bytes": 45080
+    },
+    {
+      "name": "04-verification-pass.png",
+      "sha256": "e1c53bd455bd90b9f36108f5ce7014e7148279368c5aacba8e1da297d3ad0f62",
+      "bytes": 51445
+    },
+    {
+      "name": "PPT_CAPTIONS.md",
+      "sha256": "5fb99689d17ea301e7fd9bd4db8f0634147a311fef46f0656246c694b7845339",
+      "bytes": 677
+    },
+    {
+      "name": "SCREENSHOT_README.txt",
+      "sha256": "c6d7b65650357002ba33d7349d2fb00428d90d0a5e7264aa6bb9a1e7aa2817dd",
+      "bytes": 187
+    },
+    {
+      "name": "risk-table.csv",
+      "sha256": "63c04e60cb3119047284c931f2083e07368aeada0f5317f579341a598f38814e",
+      "bytes": 1694
+    },
+    {
+      "name": "risk-table.md",
+      "sha256": "edc60e3161aa7d82c273e9a3f31bf832f9b55a590eb37e93cceaf182c3af4065",
+      "bytes": 1140
+    },
+    {
+      "name": "safety-events.jsonl",
+      "sha256": "c787ebeb0c8de407777cc343f3e6b190818fdf4da0d0facf40f685c3590a2db3",
+      "bytes": 9539
+    },
+    {
+      "name": "screenshot-detail.html",
+      "sha256": "ebf9085dbd44403eace09936805edbde4196fcf42dbcee999a8e9a324662fef0",
+      "bytes": 2314
+    },
+    {
+      "name": "screenshot-detail.png",
+      "sha256": "2d79f169eab838f9b673b46c595a58cdad4b181d9fd5c15062dbaf6210184c93",
+      "bytes": 47336
+    },
+    {
+      "name": "screenshot-overview.html",
+      "sha256": "7d7dc1a2449a5764899b51a6533e665a3915c1fa92f665fd784b5036f60fd4a7",
+      "bytes": 2954
+    },
+    {
+      "name": "screenshot-overview.png",
+      "sha256": "d8dd15501631221e5d5a05ad4ba6202784a6c51cf98a5294f9bb073dba3657ce",
+      "bytes": 49403
+    },
+    {
+      "name": "test-summary.json",
+      "sha256": "8cc842a73a2ffe867dd07d26fb43ef77a28138cc4dd7267ea0a02737878e623e",
+      "bytes": 1948
+    },
+    {
+      "name": "test-summary.md",
+      "sha256": "8c87fff83edbc4f7866d1cb4805f4d1886021ada3e017446ea6114a7543e1f27",
+      "bytes": 538
+    },
+    {
+      "name": "traceability-table.csv",
+      "sha256": "43be2f6259194b51be1e9a1c19d67fa4841ca83c5a7d854c142032a427b26e86",
+      "bytes": 1172
+    },
+    {
+      "name": "traceability-table.md",
+      "sha256": "fb48a2d21b9e3c13e74f5103e24b4f5e03769067dc4e909eb4beccc0ae851b15",
+      "bytes": 796
+    }
+  ]
+}

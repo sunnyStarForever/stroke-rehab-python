@@ -155,6 +155,14 @@ class SensorPipeline:
         self._sync_since_last = 0
         self._worker_since_last = 0
         self._pose_since_last = 0
+        now = time.monotonic()
+        self._last_rgb_monotonic = now
+        self._last_depth_monotonic = now
+        self._last_worker_monotonic = now
+        self._last_pose_success_monotonic = now
+        self._pose_source = "invalid"
+        self._pose_reuse_count = 0
+        self._valid_joint_count = 0
 
         self._on_frame: Optional[Callable] = None
         self._on_status: Optional[Callable] = None
@@ -568,6 +576,7 @@ class SensorPipeline:
             logger.warn(f"Recording metadata write failed: {exc}")
 
     def performance_stats(self):
+        now = time.monotonic()
         with self._perf_lock:
             stats = {"raw_rgb_fps": self._rgb_fps, "raw_depth_fps": self._depth_fps,
                     "sync_fps": self._sync_fps,
@@ -586,7 +595,14 @@ class SensorPipeline:
                     "sync_30fps_ok": 27.0 <= self._sync_fps <= 33.5,
                     "pair_30fps_ok": 27.0 <= self._worker_fps <= 33.5,
                     "camera_status": self._camera_status,
-                    "stopping": self._stopping.is_set()}
+                    "stopping": self._stopping.is_set(),
+                    "rgb_age_s": max(0.0, now - self._last_rgb_monotonic),
+                    "depth_age_s": max(0.0, now - self._last_depth_monotonic),
+                    "worker_age_s": max(0.0, now - self._last_worker_monotonic),
+                    "pose_age_s": max(0.0, now - self._last_pose_success_monotonic),
+                    "pose_source": self._pose_source,
+                    "pose_reuse_count": self._pose_reuse_count,
+                    "valid_joint_count": self._valid_joint_count}
             pair_recording = self._pair_recorder.stats()
             video = self._video_recorder.stats()
             pose_values = list(self._pose_ms_samples)
@@ -948,6 +964,11 @@ class SensorPipeline:
             except queue.Empty: continue
 
             self._processed += 1; self._worker_since_last += 1; self._pair_id += 1
+            pair_now = time.monotonic()
+            with self._perf_lock:
+                self._last_rgb_monotonic = pair_now
+                self._last_depth_monotonic = pair_now
+                self._last_worker_monotonic = pair_now
             emg_status, emg_rms, emg_fatigue = self._tick_emg(
                 int(pair.get("ts", 0))
             )
@@ -1037,6 +1058,24 @@ class SensorPipeline:
                 if yolo_ms > 0.0:
                     self._yolo_ms_samples.append(yolo_ms)
                 self._last_record_write_ms = record_write_ms
+                valid_joint_count = sum(
+                    1 for point in pose_3d
+                    if bool(getattr(
+                        point, "valid",
+                        point[4] if isinstance(point, (tuple, list)) and len(point) > 4 else True,
+                    ))
+                )
+                self._valid_joint_count = valid_joint_count
+                if valid_joint_count >= 5:
+                    if pose_ms > 0.0 or pair.get("mock"):
+                        self._pose_source = "inferred"
+                        self._pose_reuse_count = 0
+                        self._last_pose_success_monotonic = pair_now
+                    else:
+                        self._pose_source = "reused"
+                        self._pose_reuse_count += 1
+                else:
+                    self._pose_source = "invalid"
             raw_j3d = [
                 (point.x, point.y, point.z, point.score, point.valid)
                 for point in self._last_raw_j3d

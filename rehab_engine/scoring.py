@@ -17,6 +17,7 @@ import csv
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,8 @@ from . import logger
 class ScoreResult:
     """Mirrors the C++ ScoreResult struct."""
     status: str = ""
+    request_id: int = 0
+    training_epoch: int = 0
     count: int = 0
     completed_count: int = 0
     overall_score: float = 0.0
@@ -253,6 +256,12 @@ class ScoreBridge:
         self._cancel_start = threading.Event()
         self._ready_event = threading.Event()
         self._stderr_tail = deque(maxlen=8)
+        self._request_sequence = 0
+        self._last_submit_monotonic = 0.0
+        self._last_response_monotonic = 0.0
+        self._submit_errors = 0
+        self._response_errors = 0
+        self._training_epoch = 1
         if ready_timeout_seconds is None:
             try:
                 ready_timeout_seconds = float(
@@ -413,13 +422,45 @@ class ScoreBridge:
             scoring_joints = ScoringSkeletonAdapter.convert(joints)
         except (TypeError, ValueError):
             return False
+        self._request_sequence += 1
         msg = {
             "cmd": "frame",
             "frame_index": frame_index,
             "timestamp_ns": str(timestamp_ns),
+            "request_id": self._request_sequence,
+            "training_epoch": self._training_epoch,
             "joints": scoring_joints,
         }
-        return self._send_command(msg)
+        ok = self._send_command(msg)
+        if ok:
+            self._last_submit_monotonic = time.monotonic()
+        else:
+            self._submit_errors += 1
+        return ok
+
+    def set_training_epoch(self, epoch: int) -> None:
+        self._training_epoch = max(1, int(epoch))
+
+    def health_stats(self) -> dict:
+        now = time.monotonic()
+        with self._state_lock:
+            process_alive = bool(
+                self._running and self._process is not None
+                and self._process.poll() is None
+            )
+        return {
+            "process_alive": process_alive,
+            "request_sequence": self._request_sequence,
+            "training_epoch": self._training_epoch,
+            "last_submit_monotonic": self._last_submit_monotonic,
+            "last_response_monotonic": self._last_response_monotonic,
+            "response_age_s": (
+                max(0.0, now - self._last_response_monotonic)
+                if self._last_submit_monotonic and self._last_response_monotonic else 0.0
+            ),
+            "submit_errors": self._submit_errors,
+            "response_errors": self._response_errors,
+        }
 
     def _send_command(self, data: dict) -> bool:
         with self._io_lock:
@@ -448,6 +489,7 @@ class ScoreBridge:
             try:
                 raw = json.loads(line)
             except (ValueError, json.JSONDecodeError):
+                self._response_errors += 1
                 self._emit_error(f"评分服务返回非法 JSON：{line[:500].strip()}")
                 continue
             if raw.get("service") == "score_server" and raw.get("message") == "ready":
@@ -457,6 +499,7 @@ class ScoreBridge:
                     self._emit_error(str(raw.get("error", raw.get("message", "评分服务未就绪"))))
                 continue
             if not raw.get("ok", True) or raw.get("status") == "error":
+                self._response_errors += 1
                 self._emit_error(str(raw.get("error", raw.get("message", "评分服务返回错误"))))
                 continue
             status = str(raw.get("status", ""))
@@ -465,6 +508,7 @@ class ScoreBridge:
                     self.on_debug_state(raw.get("debug_state", raw))
                 continue
             if status and status != "ok" and self.on_score_updated:
+                self._last_response_monotonic = time.monotonic()
                 self.on_score_updated(_parse_score_result(raw))
         self._ready_event.set()
         with self._state_lock:
@@ -500,6 +544,8 @@ def _parse_score_result(raw: dict) -> ScoreResult:
     scores = raw.get("scores", raw)
     return ScoreResult(
         status=raw.get("status", ""),
+        request_id=int(raw.get("request_id", 0) or 0),
+        training_epoch=int(raw.get("training_epoch", 0) or 0),
         count=raw.get("count", 0),
         completed_count=raw.get("completed_count", raw.get("completedCount", 0)),
         overall_score=float(cycle.get("overall_score", scores.get("overall_score", scores.get("overallScore", 0.0)))),

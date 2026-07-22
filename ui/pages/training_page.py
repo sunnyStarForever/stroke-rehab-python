@@ -59,6 +59,17 @@ from rehab_engine.sensor_pipeline import SensorPipeline
 from rehab_engine.preview import PreviewComposer, PreviewFrame
 from rehab_engine.voice import VoiceAssistant
 from rehab_engine import PipelineConfig, logger
+from rehab_engine.safety import (
+    HealthManager,
+    HealthSnapshot,
+    HealthState,
+    HeartbeatSender,
+    JsonlEventLogger,
+    SafetyConfig,
+    SysfsPlatformMonitor,
+    TrainingSafetyGate,
+    snapshot_with_telemetry,
+)
 import rehab_engine  # for rehab_engine._STUB_MODE
 
 
@@ -85,6 +96,7 @@ ACTION_TIPS = {
 
 
 class TrainingState(Enum):
+    SAFE_PAUSED = "安全暂停"
     IDLE = "待采集"
     STARTING_CAPTURE = "正在启动采集"
     CAPTURING = "采集中（未训练）"
@@ -142,6 +154,12 @@ class TrainingPage(QWidget):
         self._offline_report_runners = {}
         self._feedback_history = deque(maxlen=200)
         self._debug_dialog = None
+        self._safety_gate = TrainingSafetyGate()
+        self._health_manager = HealthManager(SafetyConfig())
+        self._health_event_logger = None
+        self._platform_monitor = SysfsPlatformMonitor()
+        self._heartbeat_sender = HeartbeatSender()
+        self._last_health_decision = None
 
         # Camera detection
         self._cameras_found: list = []
@@ -270,7 +288,8 @@ class TrainingPage(QWidget):
         course = self._course_repo.find_by_id(course_id)
         if course is None:
             return False
-        if self._state in (TrainingState.TRAINING, TrainingState.RESTING, TrainingState.PAUSED):
+        if self._state in (TrainingState.TRAINING, TrainingState.RESTING, TrainingState.PAUSED,
+                            TrainingState.SAFE_PAUSED):
             self._append_feedback("课程设置已保存，将在当前训练结束后生效。")
             return False
         self._current_course = course
@@ -608,13 +627,15 @@ class TrainingPage(QWidget):
             s == TrainingState.CAPTURING and self._pipeline.is_running)
         self._btn_start.setText("开始训练")
         self._btn_pause.setEnabled(
-            s in (TrainingState.TRAINING, TrainingState.RESTING, TrainingState.PAUSED))
+            s in (TrainingState.TRAINING, TrainingState.RESTING, TrainingState.PAUSED,
+                  TrainingState.SAFE_PAUSED))
         self._btn_pause.setText("继续训练" if s == TrainingState.PAUSED else "暂停")
         self._btn_stop.setEnabled(s in (
             TrainingState.CAPTURING, TrainingState.TRAINING,
-            TrainingState.RESTING, TrainingState.PAUSED))
+            TrainingState.RESTING, TrainingState.PAUSED, TrainingState.SAFE_PAUSED))
         self._btn_report.setEnabled(
-            s in (TrainingState.TRAINING, TrainingState.RESTING, TrainingState.PAUSED))
+            s in (TrainingState.TRAINING, TrainingState.RESTING, TrainingState.PAUSED,
+                  TrainingState.SAFE_PAUSED))
         self._btn_open_report.setEnabled(bool(self._session_dir))
         self._btn_stop.setText("结束本次训练")
         self._btn_report.setVisible(False)
@@ -730,6 +751,13 @@ class TrainingPage(QWidget):
                 reason="录制启动失败，设备已安全停止。")
             return
         self._session_start_time = datetime.now().isoformat(timespec="seconds")
+        self._safety_gate = TrainingSafetyGate()
+        try:
+            self._health_event_logger = JsonlEventLogger(
+                Path(self._session_dir) / "safety", run_id="training-safety")
+        except FileExistsError:
+            self._health_event_logger = JsonlEventLogger(Path(self._session_dir) / "safety")
+        self._health_manager = HealthManager(SafetyConfig(), self._health_event_logger)
         self._current_action_dir = ""
         self._current_action_csv = ""
         self._action_summaries = [
@@ -765,6 +793,23 @@ class TrainingPage(QWidget):
             key="session_start", priority=2, force=True)
 
     def _on_pause(self):
+        if self._state == TrainingState.SAFE_PAUSED:
+            if not self._health_manager.recovery_ready():
+                self._append_feedback("安全暂停尚未满足恢复窗口，请先排除异常。")
+                return
+            if self._safety_gate.resume(recovery_ready=True, user_confirmed=True):
+                self._course_runner.resume_course()
+                self._pipeline.resume_recording()
+                if self._score_bridge is not None:
+                    self._score_bridge.set_training_epoch(self._safety_gate.epoch)
+                self._training_timer.start(1000)
+                resume_state = self._paused_from if self._paused_from in (
+                    TrainingState.TRAINING, TrainingState.RESTING) else TrainingState.TRAINING
+                self._update_state(resume_state)
+                self._preview.set_recording(True)
+                self._append_feedback(
+                    f"健康恢复并经用户确认，开始新的有效结果区间 epoch={self._safety_gate.epoch}。")
+            return
         if self._state == TrainingState.PAUSED:
             if self._course_runner.resume_course():
                 self._pipeline.resume_recording()
@@ -1142,6 +1187,11 @@ class TrainingPage(QWidget):
             self._update_state(TrainingState.TRAINING)
 
     def _on_score(self, result: ScoreResult):
+        response_epoch = int(getattr(result, "training_epoch", 0) or 0)
+        if (not self._safety_gate.can_accept(self._safety_gate.epoch)
+                or (response_epoch and response_epoch != self._safety_gate.epoch)):
+            self._append_feedback("已拒绝安全暂停期间返回的迟到评分结果。")
+            return
         self._score_panel.set_score(result)
         count = max(0, int(result.count))
         self._displayed_action_reps = count
@@ -1224,9 +1274,77 @@ class TrainingPage(QWidget):
                             self._calibrated_scoring_fps = actual_fps
                     self._last_scoring_fps_update = now
 
+    def _evaluate_training_health(self):
+        stats = self._pipeline.performance_stats()
+        score_stats = (
+            self._score_bridge.health_stats() if self._score_bridge is not None
+            else {"process_alive": False, "response_age_s": 0.0}
+        )
+        snapshot = HealthSnapshot(
+            rgb_age_s=float(stats.get("rgb_age_s", 0.0)),
+            depth_age_s=float(stats.get("depth_age_s", 0.0)),
+            worker_age_s=float(stats.get("worker_age_s", 0.0)),
+            pose_age_s=float(stats.get("pose_age_s", 0.0)),
+            pose_source=str(stats.get("pose_source", "invalid")),
+            pose_reuse_count=int(stats.get("pose_reuse_count", 0)),
+            valid_joint_count=int(stats.get("valid_joint_count", 0)),
+            scorer_running=(
+                self._state == TrainingState.RESTING
+                or bool(score_stats.get("process_alive", False))
+            ),
+            score_response_age_s=float(score_stats.get("response_age_s", 0.0)),
+            recorder_ok=int(stats.get("recording_failed", 0)) == 0,
+        )
+        snapshot_with_telemetry(snapshot, self._platform_monitor.sample())
+        decision = self._health_manager.evaluate(snapshot)
+        self._last_health_decision = decision
+        if decision.shed_noncritical_load:
+            self._preview.set_show_debug(False)
+        if decision.state == HealthState.UNSAFE:
+            self._enter_safe_pause(decision.reasons)
+        try:
+            self._heartbeat_sender.send(
+                self._state.name, decision.state.value,
+                {"rgb": snapshot.rgb_age_s, "depth": snapshot.depth_age_s,
+                 "worker": snapshot.worker_age_s, "pose": snapshot.pose_age_s,
+                 "score": snapshot.score_response_age_s},
+            )
+        except OSError:
+            # WDT service is optional during desktop development.
+            pass
+
+    def _enter_safe_pause(self, reasons):
+        if not reasons:
+            return
+        first_transition = self._safety_gate.pause(reasons)
+        if not first_transition:
+            return
+        self._paused_from = self._state
+        self._training_timer.start(1000)  # supervision continues; elapsed time does not
+        self._course_runner.pause_course()
+        self._pipeline.pause_recording()
+        self._preview.set_recording(False)
+        self._update_state(TrainingState.SAFE_PAUSED)
+        reason_text = "、".join(reasons)
+        self._append_feedback(
+            f"安全暂停：{reason_text}。训练计时和评分已停止，异常区间不计入结果。")
+        InfoBar.error(
+            "训练已进入安全暂停", f"原因：{reason_text}。排除异常并满足恢复窗口后方可继续。",
+            duration=8000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+
     # ---- Timer ticks ----
 
     def _tick_training(self):
+        if self._state == TrainingState.SAFE_PAUSED:
+            if not self._pipeline.stub_mode:
+                self._evaluate_training_health()
+            return
+        if self._state not in (TrainingState.TRAINING, TrainingState.RESTING):
+            return
+        if not self._pipeline.stub_mode and self._elapsed_seconds >= 2:
+            self._evaluate_training_health()
+            if self._state == TrainingState.SAFE_PAUSED:
+                return
         self._elapsed_seconds += 1
         m, s = divmod(self._elapsed_seconds, 60)
         self._timer_label.setText(f"{m:02d}:{s:02d}")

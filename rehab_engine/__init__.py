@@ -168,6 +168,22 @@ from .pose3d import (
     SkeletonSmoother,
 )
 from .voice import VoiceAssistant
+from .safety import (
+    ApplicationHeartbeat,
+    HealthDecision,
+    HealthManager,
+    HealthSnapshot,
+    HealthState,
+    HeartbeatSender,
+    JsonlEventLogger,
+    SafetyConfig,
+    SimulatedPlatformMonitor,
+    SysfsPlatformMonitor,
+    TrainingSafetyGate,
+    WatchdogPolicy,
+    WdtDecision,
+)
+from .safety_evidence import EvidenceExporter
 
 __all__ = [
     # Config
@@ -252,4 +268,18 @@ __all__ = [
     "JointProjector3D",
     "SkeletonSmoother",
     "VoiceAssistant",
+    "ApplicationHeartbeat",
+    "HealthDecision",
+    "HealthManager",
+    "HealthSnapshot",
+    "HealthState",
+    "HeartbeatSender",
+    "JsonlEventLogger",
+    "SafetyConfig",
+    "SimulatedPlatformMonitor",
+    "SysfsPlatformMonitor",
+    "TrainingSafetyGate",
+    "WatchdogPolicy",
+    "WdtDecision",
+    "EvidenceExporter",
 ]
