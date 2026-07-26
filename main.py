@@ -96,8 +96,10 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv)
 
+    from ui.theme import apply_app_font
     from ui.main_window import StrokeRehabWindow
 
+    apply_app_font(app)
     window = StrokeRehabWindow(diagnostics=diag)
     window.show()
 

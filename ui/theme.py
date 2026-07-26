@@ -1,8 +1,8 @@
-"""Shared visual tokens and small stylesheet helpers for the desktop UI."""
+"""Shared visual tokens, fonts and small stylesheet helpers for the desktop UI."""
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional
 
 
 COLORS: Dict[str, str] = {
@@ -24,8 +24,50 @@ COLORS: Dict[str, str] = {
     "canvas": "#F4F7FB",
 }
 
+UI_FONT_FAMILIES = [
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "SimHei",
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+    "PingFang SC",
+    "Arial Unicode MS",
+    "Segoe UI",
+    "sans-serif",
+]
+
+MONO_FONT_FAMILIES = [
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "SimHei",
+    "Consolas",
+    "Noto Sans Mono CJK SC",
+    "monospace",
+]
+
+
+def _installed_font_family(candidates):
+    """Return the first candidate that exists on the current system."""
+    try:
+        from PyQt5.QtGui import QFontDatabase
+
+        installed = {family.lower(): family for family in QFontDatabase().families()}
+    except Exception:
+        return None
+    for family in candidates:
+        if family.lower() in {"sans-serif", "monospace"}:
+            continue
+        actual = installed.get(family.lower())
+        if actual:
+            return actual
+    return None
+
 
 PAGE_STYLE = f"""
+QWidget {{
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Segoe UI", sans-serif;
+}}
 QWidget#trainingPage, QWidget#reportsPage, QScrollArea#settingsPage {{
     background: {COLORS['canvas']};
 }}
@@ -83,6 +125,58 @@ QCheckBox {{
     spacing: 8px;
 }}
 """
+
+
+def make_ui_font(point_size: int = 10, weight: int = -1):
+    """Create a UI font that prefers Chinese-capable families.
+
+    Some Qt/PyQt5 deployments pick ``Segoe UI`` or a symbol font for painter
+    overlays, which can make Chinese text or warning icons render as garbled
+    boxes.  Keeping Chinese-capable families first gives labels and QPainter
+    text a stable fallback chain across Windows and Linux boards.
+    """
+    from PyQt5.QtGui import QFont
+
+    font = QFont()
+    primary = _installed_font_family(UI_FONT_FAMILIES)
+    if hasattr(font, "setFamilies"):
+        families = ([primary] if primary else []) + [
+            family for family in UI_FONT_FAMILIES if family != primary
+        ]
+        font.setFamilies(families)
+    else:
+        font.setFamily(primary or UI_FONT_FAMILIES[0])
+    font.setPointSize(point_size)
+    if weight >= 0:
+        font.setWeight(weight)
+    return font
+
+
+def make_mono_font(point_size: int = 9):
+    """Create a monospace-ish font with Chinese fallback for debug overlays."""
+    from PyQt5.QtGui import QFont
+
+    font = QFont()
+    primary = _installed_font_family(MONO_FONT_FAMILIES)
+    if hasattr(font, "setFamilies"):
+        families = ([primary] if primary else []) + [
+            family for family in MONO_FONT_FAMILIES if family != primary
+        ]
+        font.setFamilies(families)
+    else:
+        font.setFamily(primary or MONO_FONT_FAMILIES[0])
+    font.setPointSize(point_size)
+    return font
+
+
+def apply_app_font(app: Optional[object] = None, point_size: int = 10) -> None:
+    """Apply the project-wide Chinese-safe UI font to the QApplication."""
+    from PyQt5.QtWidgets import QApplication
+
+    app = app or QApplication.instance()
+    if app is None:
+        return
+    app.setFont(make_ui_font(point_size))
 
 
 def state_badge_style(state_name: str) -> str:
