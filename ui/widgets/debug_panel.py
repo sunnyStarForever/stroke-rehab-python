@@ -24,7 +24,7 @@ from qfluentwidgets import (
     SimpleCardWidget, BodyLabel, CaptionLabel,
 )
 
-from ..theme import COLORS, pill_style
+from ..theme import COLORS, UI_FONT_FAMILIES, pill_style
 
 import numpy as np
 
@@ -32,6 +32,8 @@ import numpy as np
 try:
     import matplotlib
     matplotlib.use("Qt5Agg")
+    matplotlib.rcParams["font.sans-serif"] = UI_FONT_FAMILIES
+    matplotlib.rcParams["axes.unicode_minus"] = False
     from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
     from matplotlib.figure import Figure
 except Exception:

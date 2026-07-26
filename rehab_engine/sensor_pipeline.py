@@ -964,11 +964,6 @@ class SensorPipeline:
             except queue.Empty: continue
 
             self._processed += 1; self._worker_since_last += 1; self._pair_id += 1
-            pair_now = time.monotonic()
-            with self._perf_lock:
-                self._last_rgb_monotonic = pair_now
-                self._last_depth_monotonic = pair_now
-                self._last_worker_monotonic = pair_now
             (emg_status, emg_sample_rate_hz, emg_rms, emg_zcr,
              emg_cv, emg_fatigue, emg_envelope, emg_state) = self._tick_emg(
                 int(pair.get("ts", 0))

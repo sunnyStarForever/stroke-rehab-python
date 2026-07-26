@@ -212,33 +212,33 @@ class TrainingPage(QWidget):
 
         # Engine mode
         if rehab_engine._STUB_MODE:
-            self._append_feedback("⚠ 引擎模式: STUB（模拟数据）— 未加载 C++ .so")
+            self._append_feedback("警告：引擎模式为 STUB（模拟数据），未加载 C++ .so")
             self._preview.set_engine_mode("STUB")
         else:
-            self._append_feedback("✓ 引擎模式: FULL（真实 C++ 引擎已加载）")
+            self._append_feedback("正常：引擎模式为 FULL（真实 C++ 引擎已加载）")
             self._preview.set_engine_mode("FULL")
 
         # Python
         import sys
-        self._append_feedback(f"✓ Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+        self._append_feedback(f"正常：Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
         conda_env = os.environ.get("CONDA_DEFAULT_ENV", "")
         if conda_env:
-            self._append_feedback(f"✓ Conda 环境: {conda_env}")
+            self._append_feedback(f"正常：Conda 环境 {conda_env}")
 
         # Cameras
         self._check_cameras()
         if self._cameras_found:
-            self._append_feedback(f"✓ 检测到 {len(self._cameras_found)} 个摄像头: {', '.join(self._cameras_found)}")
+            self._append_feedback(f"正常：检测到 {len(self._cameras_found)} 个摄像头: {', '.join(self._cameras_found)}")
         else:
-            self._append_feedback("✗ 未检测到摄像头设备 (/dev/video*)")
+            self._append_feedback("错误：未检测到摄像头设备 (/dev/video*)")
 
         # Config
-        self._append_feedback(f"✓ 配置: 彩色相机={self._config.device.rgb_device_path} "
+        self._append_feedback(f"配置：彩色相机={self._config.device.rgb_device_path} "
                              f"{self._config.device.rgb_width}x{self._config.device.rgb_height} "
                              f"@{self._config.device.rgb_fps}帧/秒")
-        self._append_feedback(f"✓ 配置: 深度相机={self._config.device.depth_width}x{self._config.device.depth_height}")
+        self._append_feedback(f"配置：深度相机={self._config.device.depth_width}x{self._config.device.depth_height}")
         self._append_feedback(
-            f"✓ 配置: 肌电={'启用（真实采集）' if self._config.emg.enabled else '禁用'}")
+            f"配置：肌电={'启用（真实采集）' if self._config.emg.enabled else '禁用'}")
 
         self._append_feedback("════════════════════")
 
@@ -261,18 +261,18 @@ class TrainingPage(QWidget):
             self._check_cameras()
 
         if self._pipeline.stub_mode:
-            return "📷 模拟画面（非真实相机数据）"
+            return "相机：模拟画面（非真实相机数据）"
         if self._pipeline.is_stopping:
-            return "📷 正在释放彩色/深度相机设备"
+            return "相机：正在释放彩色/深度相机设备"
         if self._pipeline.is_running:
             stats = self._pipeline.performance_stats()
-            marker = "✓" if (stats["rgb_30fps_ok"] and stats["depth_30fps_ok"]
-                               and stats["pair_30fps_ok"]) else "⚠"
+            marker = "正常" if (stats["rgb_30fps_ok"] and stats["depth_30fps_ok"]
+                                and stats["pair_30fps_ok"]) else "警告"
             return (f"{marker} 真实数据 彩色 {stats['rgb_fps']:.1f}/30 | "
                     f"深度 {stats['depth_fps']:.1f}/30 | "
                     f"显示 {stats['pair_fps']:.1f}/30 帧/秒")
         status = self._pipeline.camera_status
-        return f"📷 真实相机 {status['status']}"
+        return f"真实相机 {status['status']}"
 
     # ---- Properties ----
 
@@ -1355,8 +1355,8 @@ class TrainingPage(QWidget):
             if not healthy and not self._fps_warning_active:
                 self._fps_warning_active = True
                 self._append_feedback(
-                    f"⚠ 真实采集帧率未达到30：彩色 {stats['rgb_fps']:.1f}，"
-                    f"深度 {stats['depth_fps']:.1f}，显示 {stats['pair_fps']:.1f} 帧/秒")
+                    f"⚠ 真实采集帧率未达到30：RGB {stats['rgb_fps']:.1f}，"
+                    f"Depth {stats['depth_fps']:.1f}，显示 {stats['pair_fps']:.1f} fps")
                 InfoBar.warning(
                     "相机帧率下降",
                     "当前显示的仍是真实数据，请检查 USB 带宽、分辨率和设备负载。",
@@ -1399,7 +1399,7 @@ class TrainingPage(QWidget):
                 self._feedback_level.setStyleSheet(
                     f"color:{COLORS['danger']}; background:{COLORS['danger_soft']}; "
                     "border-radius:9px; padding:3px 10px; font-size:11px; font-weight:700;")
-            elif any(token in message for token in ("警告", "提示", "不足", "未达到", "⚠")):
+            elif any(token in message for token in ("警告", "提示", "不足", "未达到")):
                 self._feedback_level.setText("WARN")
                 self._feedback_level.setStyleSheet(pill_style("warning"))
             else:

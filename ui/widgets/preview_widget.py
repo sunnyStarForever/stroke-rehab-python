@@ -18,6 +18,7 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import QWidget, QSizePolicy
 
 from rehab_engine.preview import PreviewFrame
+from ..theme import make_mono_font, make_ui_font
 
 # Bone pairs for skeleton connectivity (21 bones)
 BONES = [
@@ -205,7 +206,7 @@ class PreviewWidget(QWidget):
                 self._draw_depth_overlay(painter, draw_rect, opacity=1.0)
             else:
                 painter.setPen(QColor(210, 215, 222))
-                painter.setFont(QFont("Segoe UI", 15, QFont.Bold))
+                painter.setFont(make_ui_font(15, QFont.Bold))
                 painter.drawText(
                     draw_rect, Qt.AlignCenter, "未检测到真实深度数据")
         elif self._frame.rgb_image is not None:
@@ -230,8 +231,8 @@ class PreviewWidget(QWidget):
             cy = draw_rect.top() + 20
             painter.drawEllipse(QPointF(cx, cy), 6, 6)
             painter.setPen(QColor(224, 48, 48))
-            painter.setFont(QFont("Segoe UI", 11, QFont.Bold))
-            painter.drawText(cx - 70, cy + 5, "● REC")
+            painter.setFont(make_ui_font(11, QFont.Bold))
+            painter.drawText(cx - 70, cy + 5, "REC")
 
         # ── Startup: show status overlay until first frame with data ──
         if not self._frame.has_valid_2d and self._frame.rgb_image is None:
@@ -250,7 +251,7 @@ class PreviewWidget(QWidget):
         painter.setBrush(QColor(8, 15, 28, 210))
         painter.drawRoundedRect(panel, 14, 14)
 
-        count_font = QFont("Segoe UI", 22, QFont.Bold)
+        count_font = make_ui_font(22, QFont.Bold)
         painter.setFont(count_font)
         painter.setPen(QColor(255, 255, 255))
         painter.drawText(
@@ -258,7 +259,7 @@ class PreviewWidget(QWidget):
             Qt.AlignCenter,
             f"{self._progress_count} / {self._progress_target} 次",
         )
-        quality_font = QFont("Segoe UI", 10)
+        quality_font = make_ui_font(10)
         painter.setFont(quality_font)
         painter.setPen(QColor(125, 211, 252))
         painter.drawText(
@@ -277,7 +278,7 @@ class PreviewWidget(QWidget):
         center_y = rect.center().y()
 
         # ---- Title ----
-        title_font = QFont("Segoe UI", 20, QFont.Bold)
+        title_font = make_ui_font(20, QFont.Bold)
         painter.setFont(title_font)
         painter.setPen(QColor(200, 210, 220))
         painter.drawText(
@@ -286,17 +287,17 @@ class PreviewWidget(QWidget):
 
         # ---- Engine mode badge ----
         import time
-        badge_font = QFont("Segoe UI", 13)
+        badge_font = make_ui_font(13)
         painter.setFont(badge_font)
 
         if self._engine_mode == "STUB":
-            badge_text = "🔶 引擎模式: STUB（模拟数据）"
+            badge_text = "引擎模式: STUB（模拟数据）"
             badge_color = QColor(240, 180, 50)   # amber
         elif self._engine_mode == "FULL":
-            badge_text = "🔷 引擎模式: FULL（真实引擎）"
+            badge_text = "引擎模式: FULL（真实引擎）"
             badge_color = QColor(72, 180, 240)    # blue
         else:
-            badge_text = "❓ 引擎模式: 未知"
+            badge_text = "引擎模式: 未知"
             badge_color = QColor(200, 200, 200)
 
         painter.setPen(badge_color)
@@ -305,7 +306,7 @@ class PreviewWidget(QWidget):
             Qt.AlignCenter, badge_text)
 
         # ---- Frame count / timeout warning ----
-        info_font = QFont("Segoe UI", 11)
+        info_font = make_ui_font(11)
         painter.setFont(info_font)
 
         if self._frame_count == 0:
@@ -328,7 +329,7 @@ class PreviewWidget(QWidget):
                 painter.drawText(
                     QRect(0, center_y + 5, rect.width(), 24),
                     Qt.AlignCenter,
-                    f"⚠ 画面中断 ({elapsed:.0f}秒无数据)")
+                    f"警告：画面中断 ({elapsed:.0f}秒无数据)")
             else:
                 painter.setPen(QColor(150, 160, 170))
                 painter.drawText(
@@ -337,7 +338,7 @@ class PreviewWidget(QWidget):
                     f"已接收 {self._frame_count} 帧")
 
         # ---- Footer: camera status hint ----
-        hint_font = QFont("Segoe UI", 10)
+        hint_font = make_ui_font(10)
         painter.setFont(hint_font)
         painter.setPen(QColor(120, 130, 140))
 
@@ -345,9 +346,9 @@ class PreviewWidget(QWidget):
         import os
         for idx in range(3):
             if os.path.exists(f"/dev/video{idx}"):
-                hints.append(f"✓ /dev/video{idx}")
+                hints.append(f"已检测 /dev/video{idx}")
         if not hints:
-            hints.append("✗ 未检测到摄像头")
+            hints.append("未检测到摄像头")
 
         hint_text = "摄像头: " + "  ".join(hints)
         painter.drawText(
@@ -370,7 +371,7 @@ class PreviewWidget(QWidget):
         if not self._engine_mode:
             return
 
-        font = QFont("Consolas", 9)
+        font = make_mono_font(9)
         painter.setFont(font)
         fm = QFontMetrics(font)
 
@@ -455,7 +456,7 @@ class PreviewWidget(QWidget):
             if self._show_joint_index:
                 painter.setPen(QColor(255, 255, 255))
                 painter.setBrush(Qt.NoBrush)
-                font = QFont("Segoe UI", 8)
+                font = make_ui_font(8)
                 painter.setFont(font)
                 painter.drawText(pt + QPointF(7, -5), str(i))
 
@@ -474,7 +475,7 @@ class PreviewWidget(QWidget):
             f"Frame #{self._frame_count}",
         ]
 
-        font = QFont("Consolas", 9)
+        font = make_mono_font(9)
         painter.setFont(font)
         fm = QFontMetrics(font)
         line_h = fm.height() + 2
@@ -505,7 +506,7 @@ class PreviewWidget(QWidget):
         ]
         right_lines = [l for l in right_lines if l]
         if self._recording:
-            right_lines.append("REC ●")
+            right_lines.append("REC")
 
         rw = max(fm.horizontalAdvance(l) for l in right_lines) + padding * 2
         rh = line_h * len(right_lines) + padding * 2

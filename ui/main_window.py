@@ -33,6 +33,7 @@ from .pages.reports_page import ReportsPage
 from .pages.settings_page import SettingsPage
 from .pages.patient_home_page import PatientHomePage
 from .dialogs import LogDialog, LogEntry, PerformanceDialog
+from .theme import apply_app_font
 
 
 class StrokeRehabWindow(FluentWindow):
@@ -238,9 +239,9 @@ class StrokeRehabWindow(FluentWindow):
         # Engine mode badge
         from rehab_engine import _STUB_MODE
         if _STUB_MODE:
-            parts.append("🔶 STUB模式")
+            parts.append("引擎: STUB模式")
         else:
-            parts.append("🔷 引擎模式")
+            parts.append("引擎: 真实模式")
 
         # Training status
         if training.is_training:
@@ -322,6 +323,7 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv)
+    apply_app_font(app)
 
     # Diagnostics run in main.py before QApplication,
     # but as a fallback we also run here if called directly
