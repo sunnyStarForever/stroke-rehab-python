@@ -132,9 +132,6 @@ class TrainingPage(QWidget):
         self._pipeline_warning_active = False
         self._paused_from = TrainingState.IDLE
         self._displayed_action_reps = 0
-        self._scoring_submit_times = deque(maxlen=120)
-        self._last_scoring_fps_update = 0.0
-        self._calibrated_scoring_fps = 0.0
         self._session_start_time = ""
         self._current_action_dir = ""
         self._current_action_csv = ""
@@ -968,9 +965,6 @@ class TrainingPage(QWidget):
 
     def _on_action_changed(self, action):
         self._displayed_action_reps = 0
-        self._scoring_submit_times.clear()
-        self._last_scoring_fps_update = 0.0
-        self._calibrated_scoring_fps = 0.0
         self._action_label.setText(f"当前动作：{action.name_cn} ({action.action_id})")
         self._info_action.setText(f"{action.name_cn}\n{action.action_id}")
         self._instruction_label.setText(
@@ -1161,12 +1155,6 @@ class TrainingPage(QWidget):
             self._voice.speak(
                 f"完成第{count}次，评分{result.overall_score:.0f}分",
                 key=f"score_cycle_{count}", priority=7, force=True)
-        # Also feed FPS info to debug panel
-        if (self._debug_dialog is not None and self._debug_dialog.isVisible()
-                and self._calibrated_scoring_fps > 0):
-            self._debug_panel.set_fps_info(
-                self._calibrated_scoring_fps, self._skeleton_fps())
-
     def _on_score_error(self, message: str):
         self._append_feedback(f"评分提示：{message}")
 
@@ -1207,22 +1195,8 @@ class TrainingPage(QWidget):
         # ScoreBridge owns the original Rehab22 -> P-Coder coordinate transform,
         # validity gate and synthetic joint fallbacks.
         if bridge is not None:
-            now_ns = time.monotonic_ns()
-            if bridge.submit_skeleton(self._frame_index, now_ns, joints):
-                now = now_ns / 1_000_000_000.0
-                self._scoring_submit_times.append(now)
-                if (len(self._scoring_submit_times) >= 10
-                        and now - self._last_scoring_fps_update >= 2.0):
-                    elapsed = now - self._scoring_submit_times[0]
-                    actual_fps = ((len(self._scoring_submit_times) - 1) / elapsed
-                                  if elapsed > 0.0 else 0.0)
-                    if (actual_fps >= 0.5
-                            and (self._calibrated_scoring_fps <= 0.0
-                                 or abs(actual_fps - self._calibrated_scoring_fps)
-                                 / self._calibrated_scoring_fps >= 0.15)):
-                        if bridge.set_fps(actual_fps):
-                            self._calibrated_scoring_fps = actual_fps
-                    self._last_scoring_fps_update = now
+            bridge.submit_skeleton(
+                self._frame_index, time.monotonic_ns(), joints)
 
     # ---- Timer ticks ----
 

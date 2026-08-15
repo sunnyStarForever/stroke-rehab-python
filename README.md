@@ -131,6 +131,33 @@ python verify_models.py
 python test_inference.py
 ```
 
+## MP4 推理测速帧集
+
+`tools/build_mp4_benchmark_dataset.py` 只会读取录制根目录下的
+`20260723`、`20260726`、`20260727` 三个日期目录中的 `rgb.mp4`，将约 1000 张
+固定 JPEG 帧缓存到独立目录。它不包含 MP4 解码时间，适合对同一批图片比较模型、
+量化格式或输入尺寸的推理速度。
+
+```powershell
+python tools/build_mp4_benchmark_dataset.py `
+  --source-root 'D:\竞赛\recordings\sessions\output' `
+  --output 'D:\竞赛\benchmark_frames_v1'
+```
+
+输出目录包含 `images/`、`dataset_manifest.json` 与 `summary.json`。清单记录每张图片
+对应的源视频和实际帧位置；使用相同输入、目标数与种子可重建相同的帧集。默认目标为
+1000 张，可用 `--target-count 500 --seed 123` 创建较小或独立的对照集。
+
+已有缓存不会默认覆盖。确定要重建时显式加入 `--overwrite`：
+
+```powershell
+python tools/build_mp4_benchmark_dataset.py `
+  --source-root 'D:\竞赛\recordings\sessions\output' `
+  --output 'D:\竞赛\benchmark_frames_v1' --overwrite
+```
+
+不要将输出目录设在录制根目录内；脚本会拒绝这种路径，避免影响原始 MP4。
+
 ## Python 主框架迁移
 
 当前 Python 层已经拥有配置、采集生命周期、RGB/Depth 时间戳同步、处理队列、深度软件配准、ONNX 推理以及 EMG 协议和 RPMsg 调度。`_core` 保留为 V4L2/OpenNI 等底层驱动及可选 native 推理适配器，不再作为主程序控制层。

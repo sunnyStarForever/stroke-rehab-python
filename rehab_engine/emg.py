@@ -436,7 +436,7 @@ class EmgRpmsgProtocol:
         payload = cls.CONFIG.pack(
             float(getattr(config, "active_threshold", 800.0)),
             float(getattr(config, "noise_threshold", 15.0)),
-            max(1, min(0xFFFF, int(getattr(config, "window_size", 200)))),
+            max(1, min(0xFFFF, int(getattr(config, "window_size", 1000)))),
             raw_samples,
             0,
         )

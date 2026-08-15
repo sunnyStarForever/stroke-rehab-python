@@ -383,14 +383,6 @@ class ScoreBridge:
             self._skeleton_fps = skeleton_fps
         return ok
 
-    def set_fps(self, skeleton_fps: float) -> bool:
-        """Calibrate time-based scoring thresholds without resetting state."""
-        fps = max(0.5, float(skeleton_fps))
-        ok = self._send_command({"cmd": "set_fs", "fs": fps})
-        if ok:
-            self._skeleton_fps = fps
-        return ok
-
     def request_debug_state(self) -> bool:
         """Ask the subprocess to emit its current debug state.
 

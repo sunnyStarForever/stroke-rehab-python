@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from rehab_engine.course import Course, CourseAction, CourseRunner, RunnerState
 from rehab_engine.scoring import (
@@ -124,6 +124,43 @@ class ActionArtifactTests(unittest.TestCase):
 
 
 class ScoreBridgeIntegrationTests(unittest.TestCase):
+    def test_runtime_fps_update_command_is_not_exposed(self):
+        self.assertFalse(hasattr(ScoreBridge, "set_fps"))
+        bridge = ScoreBridge()
+        with patch.object(bridge, "_send_command", return_value=True) as send:
+            bridge.reset()
+            self.assertTrue(bridge.set_action("M2", 17.5))
+            self.assertTrue(bridge.request_debug_state())
+        commands = [call.args[0] for call in send.call_args_list]
+        self.assertNotIn("set_fs", {command.get("cmd") for command in commands})
+        self.assertEqual(
+            commands,
+            [
+                {"cmd": "reset"},
+                {"cmd": "set_action", "action": "M2", "fs": 17.5},
+                {"cmd": "get_debug_state"},
+            ],
+        )
+
+    def test_start_and_action_switch_preserve_existing_fps_inputs(self):
+        bridge = ScoreBridge()
+        process = SimpleNamespace(poll=lambda: None)
+        thread = MagicMock()
+        with (
+            patch("rehab_engine.scoring.subprocess.Popen", return_value=process) as popen,
+            patch("rehab_engine.scoring.threading.Thread", return_value=thread),
+            patch.object(bridge._ready_event, "wait", return_value=True),
+        ):
+            self.assertTrue(bridge.start("M1", 18.5))
+
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("--fs") + 1], "18.5")
+        with patch.object(bridge, "_send_command", return_value=True) as send:
+            self.assertTrue(bridge.set_action("M3", 16.0))
+        send.assert_called_once_with(
+            {"cmd": "set_action", "action": "M3", "fs": 16.0}
+        )
+
     def test_submit_accepts_five_valid_joints(self):
         bridge = ScoreBridge()
         bridge._running = True

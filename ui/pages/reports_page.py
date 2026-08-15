@@ -51,7 +51,7 @@ class ReportsPage(QWidget):
         self._closing = False
         self._raw_html = ""
         self._report_base_dir = Path()
-        self._current_report_path = Path()
+        self._current_report_path: Optional[Path] = None
         self._web_view = None
         self._last_report_width = -1
         self._resize_timer = QTimer(self)
@@ -168,9 +168,11 @@ class ReportsPage(QWidget):
         """Load a session report — heavy I/O runs in background thread."""
         self._session_dir = session_dir
         self._csv_path = csv_path
+        self._current_report_path = None
         self._report_title.setText(f"训练报告 — {Path(session_dir).name}")
         self._btn_save.setEnabled(True)
         self._btn_folder.setEnabled(Path(session_dir).exists())
+        self._btn_open_full.setEnabled(False)
         self._report_subtitle.setText("正在后台生成/载入报告…")
         self._report_generation += 1
         generation = self._report_generation
@@ -223,10 +225,15 @@ class ReportsPage(QWidget):
         if self._closing or generation != self._report_generation:
             return
         self._report_subtitle.setText(subtitle)
-        self._current_report_path = Path(report_path) if report_path else Path()
-        self._btn_open_full.setEnabled(
-            bool(report_path) and self._current_report_path.exists())
+        self._current_report_path = Path(report_path) if report_path else None
+        self._btn_open_full.setEnabled(self._has_current_report())
         self._set_report_html(html, Path(report_dir))
+        if (
+            not error
+            and self._report_render_mode() == "external"
+            and self._has_current_report()
+        ):
+            QTimer.singleShot(0, self._open_full_report)
         if error:
             InfoBar.error("报告生成失败", error, duration=6000,
                           position=InfoBarPosition.BOTTOM_RIGHT, parent=self)
@@ -317,7 +324,7 @@ class ReportsPage(QWidget):
     def _show_trends(self):
         self._session_dir = ""
         self._csv_path = ""
-        self._current_report_path = Path()
+        self._current_report_path = None
         self._report_title.setText("康复趋势")
         self._report_subtitle.setText("基于最近训练记录的连续康复观察")
         self._btn_save.setEnabled(True)
@@ -483,6 +490,7 @@ th,td{{text-align:left;border-bottom:1px solid #E4EAF2;padding:10px;font-size:13
         return True
 
     def _set_report_html(self, html: str, base_dir: Optional[Path] = None):
+        """Render report content without launching external applications."""
         self._raw_html = html
         self._report_base_dir = base_dir or Path()
         self._last_report_width = -1
@@ -494,17 +502,15 @@ th,td{{text-align:left;border-bottom:1px solid #E4EAF2;padding:10px;font-size:13
                 return
             self._viewer_stack.setCurrentWidget(self._browser)
             self._browser.setHtml(self._webengine_unavailable_html())
-            if self._current_report_path and self._current_report_path.exists():
+            if self._has_current_report():
                 self._btn_open_full.setEnabled(True)
             return
         if mode == "external":
             self._viewer_stack.setCurrentWidget(self._browser)
-            if not (self._current_report_path and self._current_report_path.exists()):
+            if not self._has_current_report():
                 self._browser.setHtml(self._raw_html)
                 return
             self._browser.setHtml(self._external_report_html())
-            if self._current_report_path and self._current_report_path.exists():
-                QTimer.singleShot(0, self._open_full_report)
             return
         self._viewer_stack.setCurrentWidget(self._browser)
         self._apply_responsive_html()
@@ -531,11 +537,18 @@ th,td{{text-align:left;border-bottom:1px solid #E4EAF2;padding:10px;font-size:13
         self._browser.setHtml(adapted)
         scrollbar.setValue(position)
 
+    def _has_current_report(self) -> bool:
+        return bool(
+            self._current_report_path is not None
+            and self._current_report_path.is_file()
+        )
+
     def _open_full_report(self):
-        if self._current_report_path and self._current_report_path.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._current_report_path.resolve())))
-        elif self._session_dir and Path(self._session_dir).exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self._session_dir).resolve())))
+        """Explicitly open the current report, never a fallback directory."""
+        if self._has_current_report():
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(self._current_report_path.resolve()))
+            )
 
     def _webengine_unavailable_html(self) -> str:
         return """<html><head><meta charset="utf-8"><style>
