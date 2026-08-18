@@ -201,6 +201,16 @@ def load_pipeline_config(
     # --- Environment variable overrides ---
     _env_override(config)
 
+    # The production NCNN artifact has a fixed graph shape and was benchmarked
+    # only with two threads on the two FTC664 cores.  Old settings files may
+    # contain detector_input_size=320, so these are deployment invariants rather
+    # than user preferences.
+    if str(getattr(config.pose, "detector_backend", "ncnn")).lower() == "ncnn":
+        config.pose.detector_input_size = 256
+        config.pose.detector_ncnn_threads = 2
+        config.pose.inference_cpu_affinity = (2, 3)
+        config.pose.strict_inference_affinity = True
+
     return config
 
 
@@ -268,6 +278,18 @@ def _env_override(config: PipelineConfig) -> None:
         config.calibration_file = os.environ["STROKE_CALIBRATION_FILE"]
     if os.environ.get("STROKE_INFERENCE_BACKEND"):
         config.pose.inference_backend = os.environ["STROKE_INFERENCE_BACKEND"]
+    if os.environ.get("STROKE_DETECTOR_BACKEND"):
+        config.pose.detector_backend = os.environ["STROKE_DETECTOR_BACKEND"]
+    if os.environ.get("STROKE_NCNN_PARAM"):
+        config.pose.detector_ncnn_param_path = os.environ["STROKE_NCNN_PARAM"]
+    if os.environ.get("STROKE_NCNN_BIN"):
+        config.pose.detector_ncnn_bin_path = os.environ["STROKE_NCNN_BIN"]
+    if os.environ.get("STROKE_NCNN_LIBRARY"):
+        config.pose.detector_ncnn_library_path = os.environ["STROKE_NCNN_LIBRARY"]
+    if os.environ.get("STROKE_INFERENCE_CPUS"):
+        config.pose.inference_cpu_affinity = tuple(
+            int(value.strip()) for value in os.environ["STROKE_INFERENCE_CPUS"].split(",")
+        )
     if os.environ.get("STROKE_ONNX_PROVIDER"):
         config.pose.onnx_execution_provider = os.environ["STROKE_ONNX_PROVIDER"]
     if os.environ.get("STROKE_VOICE_ENABLED"):

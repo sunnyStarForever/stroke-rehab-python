@@ -5,6 +5,33 @@
 RGB/Depth ndarray callback、归一化时间戳与目标板验收方法见
 [`docs/rgb_depth_array_transport.md`](docs/rgb_depth_array_transport.md)。
 
+## 飞腾 E2000Q 推理配置
+
+生产配置的人员检测使用固定 `256×256` 输入的 FP32 NCNN 模型，NCNN 静态库由
+PhyGCC 编译；RTMPose 仍使用 ONNX Runtime。检测模型必须位于：
+
+- `models/ncnn/distill_v8n_fp32.ncnn.param`
+- `models/ncnn/distill_v8n_fp32.ncnn.bin`
+
+在板端项目目录构建桥接库：
+
+```bash
+./build_ncnn_bridge.sh
+```
+
+脚本默认链接已验证的
+`/home/user/ncnn-20250503/build-e2000-phygcc-fp32/src/libncnn.a`，输出
+`rehab_engine/libstroke_ncnn_detector.so`。`run_board.sh` 固定设置两个 OpenMP
+线程，并通过 `taskset -c 2,3` 把推理限制在两个 FTC664 大核。启动前可执行：
+
+```bash
+./.venv/bin/python verify_runtime.py --models --json
+```
+
+验证结果必须同时显示 `ncnn-phygcc-fp32`、输入 `(1,3,256,256)`、输出
+`(1,5,1344)`、线程数 `2` 和实际亲和集合 `[2,3]`；任一条件不满足时禁止静默
+回退到 ONNX 检测器。
+
 ## 当前能力
 
 - 上肢、下肢康复课程选择与持久化

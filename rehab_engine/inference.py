@@ -1,4 +1,4 @@
-"""Python-owned ONNX deployment for person detection and RTMPose.
+"""Python-owned NCNN/ONNX deployment for person detection and RTMPose.
 
 The preprocessing and postprocessing mirror the original C++ implementations
 in ``core/pose/PersonDetectorOrt`` and ``PoseEstimatorRTMPoseOrt``.  The native
@@ -93,15 +93,35 @@ class PersonDetector:
         self.input_name = ""
         self.output_name = ""
         self.initialized = False
+        self.backend = "injected" if session is not None else ""
+        self.last_error = ""
 
     def initialize(self, model_path: str) -> bool:
-        path = Path(model_path)
         if self.session is None:
-            if not path.is_file():
-                return False
+            backend = str(getattr(self.config, "detector_backend", "ncnn")).strip().lower()
             try:
-                self.session = OrtSessionFactory.create(str(path), self.config)
-            except (ImportError, OSError, RuntimeError):
+                if backend == "ncnn":
+                    from .ncnn_runtime import NcnnSession
+
+                    required_size = int(getattr(self.config, "detector_input_size", 256))
+                    if required_size != 256:
+                        raise RuntimeError(
+                            f"PhyGCC NCNN detector requires input_size=256, got {required_size}"
+                        )
+                    self.session = NcnnSession.from_config(self.config)
+                    self.backend = "ncnn-phygcc-fp32"
+                elif backend == "onnx":
+                    path = Path(model_path)
+                    if not path.is_file():
+                        raise FileNotFoundError(f"detector model not found: {path}")
+                    self.session = OrtSessionFactory.create(str(path), self.config)
+                    self.backend = "onnxruntime"
+                else:
+                    raise RuntimeError(
+                        f"unsupported detector_backend={backend!r}; expected ncnn or onnx"
+                    )
+            except (ImportError, OSError, RuntimeError, ValueError) as error:
+                self.last_error = str(error)
                 return False
         try:
             inputs = self.session.get_inputs()
@@ -112,8 +132,20 @@ class PersonDetector:
             self.output_name = outputs[0].name
             self.initialized = bool(self.input_name and self.output_name)
             return self.initialized
-        except Exception:
+        except Exception as error:
+            self.last_error = str(error)
             return False
+
+    @property
+    def runtime_info(self) -> dict:
+        detail = dict(getattr(self.session, "runtime_info", {})) if self.session else {}
+        detail.setdefault("backend", self.backend or "uninitialized")
+        detail["initialized"] = self.initialized
+        detail["input_name"] = self.input_name
+        detail["output_name"] = self.output_name
+        if self.last_error:
+            detail["error"] = self.last_error
+        return detail
 
     def preprocess(self, bgr: np.ndarray) -> Tuple[np.ndarray, _LetterboxInfo]:
         if bgr is None or bgr.size == 0:

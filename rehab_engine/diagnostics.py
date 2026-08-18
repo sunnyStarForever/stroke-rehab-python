@@ -144,8 +144,27 @@ def run_diagnostics(config=None) -> Diagnostics:
             detail if ok else "未安装",
             "执行 pip install -r requirements.txt" if not ok else "")
 
-    model_files = (
-        ("YOLO 检测模型", stroke_root / "including/yolov8n/yolov8n.onnx"),
+    pose_config = getattr(config, "pose", None)
+    detector_backend = str(getattr(pose_config, "detector_backend", "ncnn")).lower()
+
+    def configured_path(name: str, default: str) -> Path:
+        value = str(getattr(pose_config, name, default))
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else python_root / path
+
+    detector_files = (
+        (
+            ("NCNN 256 param", configured_path(
+                "detector_ncnn_param_path", "models/ncnn/distill_v8n_fp32.ncnn.param")),
+            ("NCNN 256 bin", configured_path(
+                "detector_ncnn_bin_path", "models/ncnn/distill_v8n_fp32.ncnn.bin")),
+            ("PhyGCC NCNN 桥接库", configured_path(
+                "detector_ncnn_library_path", "rehab_engine/libstroke_ncnn_detector.so")),
+        ) if detector_backend == "ncnn" else (
+            ("YOLO ONNX 检测模型", stroke_root / "including/yolov8n/yolov8n.onnx"),
+        )
+    )
+    model_files = detector_files + (
         ("RTMPose 姿态模型", stroke_root / "including/rtmpose-t/end2end.onnx"),
         ("RTMPose pipeline", stroke_root / "including/rtmpose-t/pipeline.json"),
     )

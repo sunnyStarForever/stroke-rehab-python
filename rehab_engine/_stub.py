@@ -111,9 +111,16 @@ class PoseConfig:
     min_track_valid_points: int = 6
     max_consecutive_misses: int = 3
     motion_trigger_ratio: float = 0.35
-    detector_input_size: int = 320
+    detector_input_size: int = 256
     detector_conf_threshold: float = 0.35
     detector_nms_threshold: float = 0.45
+    detector_backend: str = "ncnn"
+    detector_ncnn_param_path: str = "models/ncnn/distill_v8n_fp32.ncnn.param"
+    detector_ncnn_bin_path: str = "models/ncnn/distill_v8n_fp32.ncnn.bin"
+    detector_ncnn_library_path: str = "rehab_engine/libstroke_ncnn_detector.so"
+    detector_ncnn_threads: int = 2
+    inference_cpu_affinity: tuple = (2, 3)
+    strict_inference_affinity: bool = True
     depth_median_window: int = 5
     enable_smoothing: bool = True
     smoothing_alpha: float = 0.35

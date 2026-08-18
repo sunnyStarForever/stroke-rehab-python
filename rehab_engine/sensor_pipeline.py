@@ -735,12 +735,27 @@ class SensorPipeline:
         self._python_inference = False
         try:
             if backend in ("python", "auto"):
+                from .ncnn_runtime import apply_inference_affinity
+
+                affinity = apply_inference_affinity(
+                    getattr(self._config.pose, "inference_cpu_affinity", (2, 3)),
+                    bool(getattr(self._config.pose, "strict_inference_affinity", True)),
+                )
+                logger.info(f"Inference CPU affinity: {affinity}")
                 detector = PythonPersonDetector(self._config.pose)
                 pose_estimator = PythonRtmposeEstimator(self._config.pose)
                 detector_ok = detector.initialize(assets["detector"])
                 pose_ok = pose_estimator.initialize(
                     assets["pose"], assets["pipeline"], assets["detail"]
                 )
+                detector_backend = str(
+                    getattr(self._config.pose, "detector_backend", "ncnn")
+                ).lower()
+                if detector_backend == "ncnn" and not detector_ok:
+                    logger.error(
+                        f"Strict NCNN detector initialization failed: {detector.last_error}"
+                    )
+                    return False
                 if pose_ok:
                     self._person_detector = detector if detector_ok else None
                     self._pose_estimator = pose_estimator
@@ -751,7 +766,8 @@ class SensorPipeline:
                     )
                     self._python_inference = True
                     logger.info(
-                        f"Python ONNX pose ready: detector={detector_ok} pose={assets['pose']}"
+                        f"Python inference ready: detector={detector.runtime_info} "
+                        f"pose_onnx={assets['pose']}"
                     )
                 elif backend == "python":
                     logger.error(
@@ -938,9 +954,22 @@ class SensorPipeline:
     def _worker_loop(self):
         if self._config.pose.enable_cpu_affinity and hasattr(_os, "sched_setaffinity"):
             try:
-                _os.sched_setaffinity(0, {int(self._config.pose.pose_cpu)})
-                logger.info(f"bind thread pose_worker to CPU{self._config.pose.pose_cpu}")
-            except (OSError, ValueError) as exc:
+                cpus = {
+                    int(cpu) for cpu in getattr(
+                        self._config.pose, "inference_cpu_affinity", (2, 3)
+                    )
+                }
+                if cpus != {2, 3}:
+                    raise RuntimeError(f"inference affinity must be CPU2-3, got {sorted(cpus)}")
+                _os.sched_setaffinity(0, cpus)
+                effective = set(_os.sched_getaffinity(0))
+                if effective != cpus:
+                    raise RuntimeError(f"effective affinity is {sorted(effective)}")
+                logger.info("bind pose/NCNN inference worker to CPU2-3")
+            except (OSError, ValueError, RuntimeError) as exc:
+                if bool(getattr(self._config.pose, "strict_inference_affinity", True)):
+                    logger.error(f"strict inference affinity failed: {exc}")
+                    return
                 logger.warn(f"bind thread pose_worker failed: {exc}")
         pose_interval = max(1, self._config.pose.pose_interval)
         while self._running.is_set():

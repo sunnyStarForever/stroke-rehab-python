@@ -9,10 +9,17 @@ depth_capture:
 
 pose:
   inference_backend: "python"
+  detector_backend: "ncnn"
+  detector_ncnn_param_path: "models/ncnn/distill_v8n_fp32.ncnn.param"
+  detector_ncnn_bin_path: "models/ncnn/distill_v8n_fp32.ncnn.bin"
+  detector_ncnn_library_path: "rehab_engine/libstroke_ncnn_detector.so"
+  detector_ncnn_threads: 2
+  inference_cpu_affinity: [2, 3]
+  strict_inference_affinity: true
   onnx_execution_provider: "auto"
   onnx_intra_op_threads: 1
   onnx_inter_op_threads: 1
-  detector_input_size: 320
+  detector_input_size: 256
   detector_conf_threshold: 0.35
   detector_nms_threshold: 0.45
   min_score: 0.15
