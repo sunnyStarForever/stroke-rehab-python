@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -244,6 +245,12 @@ class PersonDetector:
         boxes = self.detect(bgr)
         return max(boxes, key=lambda item: item.w * item.h) if boxes else BoundingBox2D()
 
+    def close(self) -> None:
+        if self.session is not None and hasattr(self.session, "close"):
+            self.session.close()
+        self.session = None
+        self.initialized = False
+
 
 class AdaptiveRoiTracker:
     """Low-frequency YOLO + pose-feedback ROI ported from the C++ provider."""
@@ -365,10 +372,14 @@ class RtmposeEstimator:
     def __init__(self, config: Any, session=None):
         self.config = config
         self.session = session
+        self._session_injected = session is not None
         self.params = RtmposeRuntimeParams()
         self.input_name = "input"
         self.output_names = ["simcc_x", "simcc_y"]
         self.initialized = False
+        self.backend = "injected" if session is not None else ""
+        self.last_error = ""
+        self.model_path = ""
 
     def initialize(
         self,
@@ -377,22 +388,85 @@ class RtmposeEstimator:
         detail_json_path: str = "",
     ) -> bool:
         self._load_runtime_params(pipeline_json_path, detail_json_path)
-        if self.session is None:
-            if not Path(model_path).is_file():
-                return False
+        self.last_error = ""
+        self.model_path = str(model_path)
+        if not self._session_injected:
+            self.close()
+            requested = str(getattr(self.config, "pose_backend", "ncnn")).strip().lower()
+            self.backend = requested
             try:
-                self.session = OrtSessionFactory.create(model_path, self.config)
-            except (ImportError, OSError, RuntimeError):
+                if requested == "ncnn":
+                    from .rtmpose_ncnn_runtime import RtmposeNcnnSession
+
+                    self.session = RtmposeNcnnSession.from_config(self.config)
+                    self.backend = "ncnn-phygcc-fp32"
+                elif requested == "ort":
+                    path = Path(model_path)
+                    if not path.is_file():
+                        raise FileNotFoundError(f"RTMPose ONNX model not found: {path}")
+                    self.session = OrtSessionFactory.create(str(path), self.config)
+                    self.backend = "onnxruntime"
+                else:
+                    raise ValueError(
+                        f"unsupported pose_backend={requested!r}; expected ncnn or ort"
+                    )
+            except (ImportError, OSError, RuntimeError, ValueError) as error:
+                self.last_error = str(error)
+                self.session = None
+                self.initialized = False
                 return False
         try:
             inputs = [item.name for item in self.session.get_inputs()]
             outputs = [item.name for item in self.session.get_outputs()]
             if "input" not in inputs or "simcc_x" not in outputs or "simcc_y" not in outputs:
-                return False
+                raise RuntimeError(
+                    f"RTMPose session contract mismatch: inputs={inputs}, outputs={outputs}"
+                )
             self.initialized = True
             return True
-        except Exception:
+        except Exception as error:
+            self.last_error = str(error)
+            if not self._session_injected:
+                self.close()
             return False
+
+    @property
+    def runtime_info(self) -> dict:
+        detail = dict(getattr(self.session, "runtime_info", {})) if self.session else {}
+        detail.setdefault("backend", self.backend or "uninitialized")
+        detail.setdefault("model", self.model_path)
+        detail.setdefault("input_shape", [1, 3, 256, 192])
+        detail.setdefault("output_shapes", [[1, 26, 384], [1, 26, 512]])
+        if self.backend == "onnxruntime":
+            detail.setdefault("threads", max(
+                1, int(getattr(self.config, "onnx_intra_op_threads", 1))
+            ))
+            detail.setdefault("inter_op_threads", max(
+                1, int(getattr(self.config, "onnx_inter_op_threads", 1))
+            ))
+        if "cpu_affinity" not in detail:
+            try:
+                detail["cpu_affinity"] = sorted(os.sched_getaffinity(0))
+            except (AttributeError, OSError):
+                detail["cpu_affinity"] = None
+        detail["initialized"] = self.initialized
+        detail["input_name"] = self.input_name
+        detail["output_names"] = list(self.output_names)
+        if self.last_error:
+            detail["error"] = self.last_error
+        return detail
+
+    def close(self) -> None:
+        if self.session is not None and hasattr(self.session, "close"):
+            self.session.close()
+        self.session = None
+        self.initialized = False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _load_runtime_params(self, pipeline_path: str, detail_path: str) -> None:
         for path_string in (pipeline_path, detail_path):
@@ -519,6 +593,14 @@ class RtmposeEstimator:
         started = time.monotonic()
         tensor, inverse = self.preprocess(bgr, box)
         outputs = self.session.run(self.output_names, {self.input_name: tensor})
+        if len(outputs) != 2:
+            raise RuntimeError(f"RTMPose expected two outputs, got {len(outputs)}")
+        expected = ((1, 26, 384), (1, 26, 512))
+        actual = tuple(tuple(np.asarray(value).shape) for value in outputs)
+        if actual != expected:
+            raise RuntimeError(f"RTMPose output shape mismatch: expected={expected}, actual={actual}")
+        if not all(np.isfinite(np.asarray(value)).all() for value in outputs):
+            raise RuntimeError("RTMPose output contains non-finite values")
         result.keypoints = self.decode_simcc(outputs[0], outputs[1], inverse)
         result.valid_count = sum(point.valid for point in result.keypoints)
         result.mean_score = (

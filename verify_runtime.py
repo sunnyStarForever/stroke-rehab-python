@@ -151,7 +151,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--models", action="store_true",
-        help="load the PhyGCC NCNN detector and ONNX pose model, then verify CPU2-3 affinity",
+        help="load the configured NCNN detector and RTMPose backend, then verify CPU2-3 affinity",
     )
     parser.add_argument("--ui", action="store_true", help="construct the UI using offscreen Qt")
     parser.add_argument(

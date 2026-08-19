@@ -7,11 +7,13 @@ RGB/Depth ndarray callback、归一化时间戳与目标板验收方法见
 
 ## 飞腾 E2000Q 推理配置
 
-生产配置的人员检测使用固定 `256×256` 输入的 FP32 NCNN 模型，NCNN 静态库由
-PhyGCC 编译；RTMPose 仍使用 ONNX Runtime。检测模型必须位于：
+生产配置的人员检测和 RTMPose 均使用 FP32 NCNN 模型，NCNN 静态库由
+PhyGCC 编译。模型必须位于：
 
 - `models/ncnn/distill_v8n_fp32.ncnn.param`
 - `models/ncnn/distill_v8n_fp32.ncnn.bin`
+- `models/ncnn/rtmpose_halpe26_fp32.ncnn.param`
+- `models/ncnn/rtmpose_halpe26_fp32.ncnn.bin`
 
 在板端项目目录构建桥接库：
 
@@ -21,16 +23,30 @@ PhyGCC 编译；RTMPose 仍使用 ONNX Runtime。检测模型必须位于：
 
 脚本默认链接已验证的
 `/home/user/ncnn-20250503/build-e2000-phygcc-fp32/src/libncnn.a`，输出
-`rehab_engine/libstroke_ncnn_detector.so`。`run_board.sh` 固定设置两个 OpenMP
-线程，并通过 `taskset -c 2,3` 把推理限制在两个 FTC664 大核。启动前可执行：
+`rehab_engine/libstroke_ncnn_detector.so` 和
+`rehab_engine/libstroke_rtmpose_ncnn.so`。`run_board.sh` 让控制面继承CPU0，
+原生桥接再把两个NCNN线程分别固定到CPU2、CPU3；CPU1保留给小核肌电，
+Linux应用不使用。启动前可执行：
 
 ```bash
 ./.venv/bin/python verify_runtime.py --models --json
 ```
 
-验证结果必须同时显示 `ncnn-phygcc-fp32`、输入 `(1,3,256,256)`、输出
-`(1,5,1344)`、线程数 `2` 和实际亲和集合 `[2,3]`；任一条件不满足时禁止静默
-回退到 ONNX 检测器。
+验证结果必须同时显示检测与姿态后端为 `ncnn-phygcc-fp32`、固定输入输出、
+线程数 `2` 和实际亲和集合 `[2,3]`；任一条件不满足时禁止静默回退。
+
+需要显式恢复 ONNX Runtime 姿态后端时执行：
+
+```bash
+STROKE_POSE_BACKEND=ort ./run_board.sh
+```
+
+该设置只切换 RTMPose；人员检测继续使用 PhyGCC NCNN。NCNN 初始化失败不会
+自动触发 ORT，必须修复资产或显式设置 `pose_backend: ort`。
+
+训练默认只保存骨架、评分和报告数据，不启动视频编码。需要保留现场视频时，
+在开始训练前勾选“录制MP4（会降低性能）”；未勾选时不会创建 `rgb.mp4`，
+也不会启动视频编码线程或向视频队列复制帧。
 
 ## 当前能力
 

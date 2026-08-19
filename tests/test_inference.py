@@ -1,5 +1,7 @@
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 
@@ -133,6 +135,66 @@ class RtmposeTests(unittest.TestCase):
         self.assertEqual(rehab[7].x, 5.0)   # left shoulder
         self.assertEqual(rehab[13].x, 10.0) # right wrist
         self.assertEqual(rehab[17].x, 21.0) # left big/small toe midpoint
+
+    def test_explicit_ncnn_and_ort_backends_share_the_pose_contract(self):
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        box = BoundingBox2D(100, 50, 300, 400, 0.9, True)
+        with TemporaryDirectory() as directory:
+            onnx = Path(directory) / "pose.onnx"
+            onnx.write_bytes(b"model")
+            with patch(
+                "rehab_engine.rtmpose_ncnn_runtime.RtmposeNcnnSession.from_config",
+                return_value=_PoseSession(),
+            ):
+                ncnn = RtmposeEstimator(PoseConfig(pose_backend="ncnn"))
+                self.assertTrue(ncnn.initialize(str(onnx)))
+            with patch(
+                "rehab_engine.inference.OrtSessionFactory.create",
+                return_value=_PoseSession(),
+            ):
+                ort = RtmposeEstimator(PoseConfig(pose_backend="ort"))
+                self.assertTrue(ort.initialize(str(onnx)))
+            ncnn_result = ncnn.infer(image, box)
+            ort_result = ort.infer(image, box)
+            self.assertEqual(ncnn.backend, "ncnn-phygcc-fp32")
+            self.assertEqual(ort.backend, "onnxruntime")
+            self.assertEqual(ort.runtime_info["threads"], 1)
+            self.assertIn("cpu_affinity", ort.runtime_info)
+            self.assertEqual(ncnn_result.valid_count, ort_result.valid_count)
+            for left, right in zip(ncnn_result.keypoints, ort_result.keypoints):
+                self.assertAlmostEqual(left.x, right.x, places=5)
+                self.assertAlmostEqual(left.y, right.y, places=5)
+                self.assertAlmostEqual(left.score, right.score, places=5)
+
+    def test_ncnn_initialization_failure_does_not_silently_fall_back_to_ort(self):
+        with patch(
+            "rehab_engine.rtmpose_ncnn_runtime.RtmposeNcnnSession.from_config",
+            side_effect=RuntimeError("bridge load failed"),
+        ), patch("rehab_engine.inference.OrtSessionFactory.create") as ort_create:
+            estimator = RtmposeEstimator(PoseConfig(pose_backend="ncnn"))
+            self.assertFalse(estimator.initialize("pose.onnx"))
+        ort_create.assert_not_called()
+        self.assertIn("bridge load failed", estimator.last_error)
+
+    def test_invalid_backend_is_rejected_without_creating_any_session(self):
+        with patch("rehab_engine.inference.OrtSessionFactory.create") as ort_create:
+            estimator = RtmposeEstimator(PoseConfig(pose_backend="automatic"))
+            self.assertFalse(estimator.initialize("pose.onnx"))
+        ort_create.assert_not_called()
+        self.assertIn("unsupported pose_backend", estimator.last_error)
+
+    def test_infer_rejects_invalid_output_shape(self):
+        class BadSession(_PoseSession):
+            def run(self, outputs, feeds):
+                return [np.zeros((1, 26, 383), dtype=np.float32), np.zeros((1, 26, 512))]
+
+        estimator = RtmposeEstimator(PoseConfig(), BadSession())
+        self.assertTrue(estimator.initialize("injected.onnx"))
+        with self.assertRaisesRegex(RuntimeError, "output shape mismatch"):
+            estimator.infer(
+                np.zeros((480, 640, 3), dtype=np.uint8),
+                BoundingBox2D(100, 50, 300, 400, 0.9, True),
+            )
 
 
 if __name__ == "__main__":

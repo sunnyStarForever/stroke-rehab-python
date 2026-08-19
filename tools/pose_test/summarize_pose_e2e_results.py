@@ -26,7 +26,8 @@ def main() -> int:
     ort = load_rounds(args.results, "ort")
     ncnn = load_rounds(args.results, "ncnn")
     for result in ort + ncnn:
-        if result["measurements"] != 600 or result["cpu_affinity"] != [2, 3] or result["threads"] != 2:
+        expected_measurements = int(result["samples"]) * int(result["repeat"])
+        if result["measurements"] != expected_measurements or result["cpu_affinity"] != [2, 3] or result["threads"] != 2:
             raise RuntimeError("Benchmark protocol mismatch")
 
     comparison = {}
@@ -54,7 +55,7 @@ def main() -> int:
             "dataset": "Halpe200-val-body26",
             "input": "200 Halpe instances from 183 JPEG images",
             "rounds": 3,
-            "measurements_per_round": 600,
+            "measurements_per_round": ort[0]["measurements"],
             "warmup_per_round": 10,
             "cpu_affinity": [2, 3],
             "threads": 2,
@@ -72,7 +73,8 @@ def main() -> int:
 
     lines = [
         "# 飞腾 E2000Q RTMPose Halpe200 端到端速度对比", "",
-        "- CPU：CPU2、CPU3", "- 推理线程：2", "- 每个后端：3 轮，每轮 10 次预热及 600 次计时",
+        "- CPU：CPU2、CPU3", "- 推理线程：2",
+        f"- 每个后端：3 轮，每轮 10 次预热及 {ort[0]['measurements']} 次计时",
         "- 范围：JPEG 解码、标注框仿射裁剪/归一化、模型推理、SimCC 解码及原图坐标映射", "",
         "| 阶段 | ORT Mean (ms) | PhyGCC NCNN Mean (ms) | ORT P95 (ms) | NCNN P95 (ms) | 降幅 | 加速比 |",
         "|---|---:|---:|---:|---:|---:|---:|",

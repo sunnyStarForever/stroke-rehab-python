@@ -6,6 +6,9 @@ depth_capture:
   width: 640
   height: 480
   fps: 30
+  enable_cpu_affinity: true
+  rgb_capture_cpu: 0
+  depth_capture_cpu: 0
 
 pose:
   inference_backend: "python"
@@ -14,8 +17,16 @@ pose:
   detector_ncnn_bin_path: "models/ncnn/distill_v8n_fp32.ncnn.bin"
   detector_ncnn_library_path: "rehab_engine/libstroke_ncnn_detector.so"
   detector_ncnn_threads: 2
+  pose_backend: "ncnn"
+  pose_ncnn_param_path: "models/ncnn/rtmpose_halpe26_fp32.ncnn.param"
+  pose_ncnn_bin_path: "models/ncnn/rtmpose_halpe26_fp32.ncnn.bin"
+  pose_ncnn_library_path: "rehab_engine/libstroke_rtmpose_ncnn.so"
+  pose_ncnn_threads: 2
   inference_cpu_affinity: [2, 3]
   strict_inference_affinity: true
+  sync_or_ui_cpu: 0
+  detector_cpu: 2
+  pose_cpu: 3
   onnx_execution_provider: "auto"
   onnx_intra_op_threads: 1
   onnx_inter_op_threads: 1
@@ -81,5 +92,6 @@ performance:
 
 recording:
   async_video_recording: true
+  record_rgb_video_by_default: false
   recording_queue_capacity: 90
   recording_drain_timeout_sec: 5.0

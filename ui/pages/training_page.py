@@ -34,7 +34,7 @@ from typing import Optional
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QSizePolicy, QDialog,
+    QLabel, QSizePolicy, QDialog, QCheckBox,
 )
 
 from qfluentwidgets import (
@@ -55,7 +55,7 @@ from rehab_engine.scoring import (
     ScoringCsvRecorder,
     ScoringSkeletonAdapter,
 )
-from rehab_engine.sensor_pipeline import SensorPipeline
+from rehab_engine.sensor_pipeline import RecordingOptions, SensorPipeline
 from rehab_engine.preview import PreviewComposer, PreviewFrame
 from rehab_engine.voice import VoiceAssistant
 from rehab_engine import PipelineConfig, logger
@@ -536,6 +536,13 @@ class TrainingPage(QWidget):
         self._btn_report.setVisible(False)
         self._btn_debug.setText("调试窗口")
         self._btn_debug.setCheckable(False)
+        self._record_mp4_checkbox = QCheckBox("录制MP4（会降低性能）")
+        self._record_mp4_checkbox.setChecked(bool(
+            getattr(self._config, "record_rgb_video_by_default", False)
+        ))
+        self._record_mp4_checkbox.setToolTip(
+            "默认关闭。开启后会额外编码并保存 rgb.mp4，可能降低相机和推理帧率。"
+        )
 
         for button in [self._btn_capture, self._btn_start, self._btn_pause, self._btn_stop,
                        self._btn_report, self._btn_open_report]:
@@ -558,6 +565,7 @@ class TrainingPage(QWidget):
         ctrl.addWidget(self._btn_start)
         ctrl.addWidget(self._btn_pause)
         ctrl.addWidget(self._btn_stop)
+        ctrl.addWidget(self._record_mp4_checkbox)
         ctrl.addStretch()
         ctrl.addWidget(self._btn_debug)
         ctrl.addWidget(self._btn_report)
@@ -613,6 +621,9 @@ class TrainingPage(QWidget):
         self._btn_report.setEnabled(
             s in (TrainingState.TRAINING, TrainingState.RESTING, TrainingState.PAUSED))
         self._btn_open_report.setEnabled(bool(self._session_dir))
+        self._record_mp4_checkbox.setEnabled(s in (
+            TrainingState.IDLE, TrainingState.FINISHED, TrainingState.CAPTURING
+        ))
         self._btn_stop.setText("结束本次训练")
         self._btn_report.setVisible(False)
 
@@ -715,9 +726,15 @@ class TrainingPage(QWidget):
         self._frame_index = 0
         self._score_panel.reset()
         self._append_feedback(f"启动正式训练：{self._current_course.course_name}")
+        record_mp4 = self._record_mp4_checkbox.isChecked()
         try:
             self._session_dir = self._pipeline.start_recording(
-                str(self._record_sessions_dir()))
+                RecordingOptions(
+                    save_root=str(self._record_sessions_dir()),
+                    record_skeleton=True,
+                    record_rgb=record_mp4,
+                    record_depth=False,
+                ))
         except OSError as exc:
             self._append_feedback(f"录制启动失败：{exc}")
             InfoBar.error("录制启动失败", str(exc),
@@ -726,6 +743,11 @@ class TrainingPage(QWidget):
                 TrainingState.IDLE, generate_report=False,
                 reason="录制启动失败，设备已安全停止。")
             return
+        self._append_feedback(
+            "MP4录像已开启，训练期间可能降低帧率。"
+            if record_mp4 else
+            "MP4录像未开启，仅保存骨架、评分和训练报告数据。"
+        )
         self._session_start_time = datetime.now().isoformat(timespec="seconds")
         self._current_action_dir = ""
         self._current_action_csv = ""

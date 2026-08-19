@@ -75,7 +75,7 @@ from .pose3d import (
 class RecordingOptions:
     save_root: str = "records"
     record_skeleton: bool = True
-    record_rgb: bool = True
+    record_rgb: bool = False
     record_depth: bool = False
     mirror_preview: bool = False
     record_valid_3d_only: bool = False
@@ -337,6 +337,11 @@ class SensorPipeline:
             worker.join(timeout=5.0)
             if worker.is_alive():
                 errors.append("pipeline worker did not exit within 5 seconds")
+
+        try:
+            self._close_pose_models()
+        except Exception as exc:
+            errors.append(f"pose models: {exc}")
 
         # No worker may start a new write after _running was cleared. Recorder
         # stop shares its write lock, so an in-flight row finishes first.
@@ -658,7 +663,9 @@ class SensorPipeline:
         while self._running.is_set():
             timestamp_ns = time.monotonic_ns()
             if (self._config.async_video_recording
-                    and self._recording and not self._recording_paused):
+                    and self._recording and not self._recording_paused
+                    and (self._recording_options.record_rgb
+                         or self._recording_options.record_depth)):
                 bgr_image, _untrusted_depth = self._synthetic_images()
                 self._video_recorder.submit(RecordingFrame(
                     bgr_image=bgr_image,
@@ -722,8 +729,8 @@ class SensorPipeline:
 
     def _init_pose_models(self):
         if not self._config.pose.enable_pose:
+            self._close_pose_models()
             self._pose_models_ready = False
-            self._person_detector = self._pose_estimator = self._roi_tracker = None
             logger.info("Pose inference disabled by configuration")
             return False
         assets = self._model_assets()
@@ -735,13 +742,10 @@ class SensorPipeline:
         self._python_inference = False
         try:
             if backend in ("python", "auto"):
-                from .ncnn_runtime import apply_inference_affinity
-
-                affinity = apply_inference_affinity(
-                    getattr(self._config.pose, "inference_cpu_affinity", (2, 3)),
-                    bool(getattr(self._config.pose, "strict_inference_affinity", True)),
-                )
-                logger.info(f"Inference CPU affinity: {affinity}")
+                # Do not bind here: model initialization runs on the Qt/control
+                # thread, which must remain on CPU0.  _worker_loop binds only
+                # the inference worker to CPU2-3 before the first model call.
+                logger.info("Inference CPU affinity deferred to pipeline-worker")
                 detector = PythonPersonDetector(self._config.pose)
                 pose_estimator = PythonRtmposeEstimator(self._config.pose)
                 detector_ok = detector.initialize(assets["detector"])
@@ -752,6 +756,8 @@ class SensorPipeline:
                     getattr(self._config.pose, "detector_backend", "ncnn")
                 ).lower()
                 if detector_backend == "ncnn" and not detector_ok:
+                    detector.close()
+                    pose_estimator.close()
                     logger.error(
                         f"Strict NCNN detector initialization failed: {detector.last_error}"
                     )
@@ -767,12 +773,16 @@ class SensorPipeline:
                     self._python_inference = True
                     logger.info(
                         f"Python inference ready: detector={detector.runtime_info} "
-                        f"pose_onnx={assets['pose']}"
+                        f"pose={pose_estimator.runtime_info}"
                     )
-                elif backend == "python":
+                else:
+                    detector.close()
+                    pose_estimator.close()
                     logger.error(
-                        "Python ONNX backend unavailable; install onnxruntime and verify model paths"
+                        f"Strict Python pose backend initialization failed: "
+                        f"{pose_estimator.last_error}"
                     )
+                    return False
 
             native_pose_api = (
                 _engine is not None
@@ -829,6 +839,17 @@ class SensorPipeline:
             logger.error(f"Pose model init failed: {e}")
             return False
 
+    def _close_pose_models(self) -> None:
+        pose = self._pose_estimator
+        detector = self._person_detector
+        self._pose_estimator = None
+        self._person_detector = None
+        self._roi_tracker = None
+        self._pose_models_ready = False
+        for model in (pose, detector):
+            if model is not None and hasattr(model, "close"):
+                model.close()
+
     # ── Full capture (SyncedCapture + ONNX) ───────────────────────
 
     def _start_real_capture(self):
@@ -882,7 +903,9 @@ class SensorPipeline:
                         "source": "python-sync",
                     }
                 if (self._config.async_video_recording
-                        and self._recording and not self._recording_paused):
+                        and self._recording and not self._recording_paused
+                        and (self._recording_options.record_rgb
+                             or self._recording_options.record_depth)):
                     self._video_recorder.submit(RecordingFrame(
                         bgr_image=pair.rgb.image,
                         depth_image=pair.depth.image,
@@ -1043,7 +1066,9 @@ class SensorPipeline:
                 )
 
             if self._recording and not self._recording_paused:
-                if not self._config.async_video_recording:
+                if (not self._config.async_video_recording
+                        and (self._recording_options.record_rgb
+                             or self._recording_options.record_depth)):
                     self._video_recorder.submit(RecordingFrame(
                         bgr_image=bgr_image,
                         depth_image=depth_image,

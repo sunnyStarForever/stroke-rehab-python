@@ -20,6 +20,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--duration", type=float, default=15.0)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--record-mp4", action="store_true",
+        help="record the RGB stream to rgb.mp4 (disabled by default)")
+    parser.add_argument(
+        "--record-depth-video", action="store_true",
+        help="record the depth stream to depth.avi (disabled by default)")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
 
@@ -72,8 +78,8 @@ def main() -> int:
         session_dir = pipeline.start_recording(RecordingOptions(
             save_root=str(args.output),
             record_skeleton=True,
-            record_rgb=True,
-            record_depth=True,
+            record_rgb=bool(args.record_mp4),
+            record_depth=bool(args.record_depth_video),
             record_valid_3d_only=True,
         ))
         time.sleep(max(1.0, args.duration))

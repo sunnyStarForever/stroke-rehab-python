@@ -91,6 +91,25 @@ class LogRoutingTests(unittest.TestCase):
 
 
 class AsyncRecorderTests(unittest.TestCase):
+    def test_video_disabled_does_not_start_encoder_or_accept_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = RgbDepthVideoRecorder()
+            self.assertTrue(recorder.start(
+                directory, 30, 16, 12, record_rgb=False,
+                record_depth=False, queue_capacity=2))
+            stats = recorder.stats()
+            self.assertIsNone(recorder._thread)
+            self.assertEqual(stats.rgb_path, "")
+            self.assertEqual(stats.depth_path, "")
+            self.assertEqual(stats.metadata_path, "")
+            self.assertFalse(recorder.submit(RecordingFrame(
+                np.zeros((12, 16, 3), dtype=np.uint8),
+                None, 1, 1, 1)))
+            self.assertEqual(recorder.stats().received, 0)
+            self.assertFalse((Path(directory) / "rgb.mp4").exists())
+            self.assertFalse((Path(directory) / "video_frames.csv").exists())
+            recorder.stop()
+
     def test_bounded_queue_owns_array_references_until_drain(self):
         with tempfile.TemporaryDirectory() as directory:
             recorder = RgbDepthVideoRecorder()

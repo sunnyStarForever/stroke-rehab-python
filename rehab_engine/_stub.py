@@ -102,7 +102,7 @@ class PoseConfig:
     pose_interval: int = 6
     enable_pose_reuse: bool = True
     enable_cpu_affinity: bool = True
-    sync_or_ui_cpu: int = 1
+    sync_or_ui_cpu: int = 0
     detector_cpu: int = 2
     pose_cpu: int = 3
     detector_interval: int = 30
@@ -119,6 +119,11 @@ class PoseConfig:
     detector_ncnn_bin_path: str = "models/ncnn/distill_v8n_fp32.ncnn.bin"
     detector_ncnn_library_path: str = "rehab_engine/libstroke_ncnn_detector.so"
     detector_ncnn_threads: int = 2
+    pose_backend: str = "ncnn"
+    pose_ncnn_param_path: str = "models/ncnn/rtmpose_halpe26_fp32.ncnn.param"
+    pose_ncnn_bin_path: str = "models/ncnn/rtmpose_halpe26_fp32.ncnn.bin"
+    pose_ncnn_library_path: str = "rehab_engine/libstroke_rtmpose_ncnn.so"
+    pose_ncnn_threads: int = 2
     inference_cpu_affinity: tuple = (2, 3)
     strict_inference_affinity: bool = True
     depth_median_window: int = 5
@@ -223,6 +228,7 @@ class PipelineConfig:
     record_pairs: bool = False
     record_path: str = "recordings"
     async_video_recording: bool = True
+    record_rgb_video_by_default: bool = False
     recording_queue_capacity: int = 90
     recording_drain_timeout_sec: float = 5.0
     selected_course_id: str = ""

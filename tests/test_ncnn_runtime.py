@@ -49,7 +49,25 @@ class NcnnRuntimeTests(unittest.TestCase):
                 config = load_pipeline_config(project_root=root)
             self.assertEqual(config.pose.detector_input_size, 256)
             self.assertEqual(config.pose.detector_ncnn_threads, 2)
+            self.assertEqual(config.pose.pose_ncnn_threads, 2)
+            self.assertEqual(config.pose.pose_backend, "ncnn")
             self.assertEqual(tuple(config.pose.inference_cpu_affinity), (2, 3))
+            self.assertFalse(config.record_rgb_video_by_default)
+
+    def test_pose_backend_environment_override_is_explicit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "configs").mkdir()
+            (root / "configs" / "device.yaml").write_text("pose: {}\n", encoding="utf-8")
+            with patch.dict(
+                "os.environ",
+                {
+                    "STROKE_USER_CONFIG": str(root / "missing.json"),
+                    "STROKE_POSE_BACKEND": "ort",
+                },
+            ):
+                config = load_pipeline_config(project_root=root)
+            self.assertEqual(config.pose.pose_backend, "ort")
 
     def test_session_exposes_ort_compatible_fixed_shapes(self):
         with tempfile.TemporaryDirectory() as directory:

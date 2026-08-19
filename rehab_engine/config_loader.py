@@ -211,6 +211,19 @@ def load_pipeline_config(
         config.pose.inference_cpu_affinity = (2, 3)
         config.pose.strict_inference_affinity = True
 
+    pose_backend = str(getattr(config.pose, "pose_backend", "ncnn")).strip().lower()
+    if pose_backend not in ("ncnn", "ort"):
+        raise ValueError(
+            f"unsupported pose_backend={pose_backend!r}; expected ncnn or ort"
+        )
+    config.pose.pose_backend = pose_backend
+    if pose_backend == "ncnn":
+        if int(getattr(config.pose, "pose_ncnn_threads", 2)) != 2:
+            raise ValueError("RTMPose NCNN requires pose_ncnn_threads=2")
+        config.pose.pose_ncnn_threads = 2
+        config.pose.inference_cpu_affinity = (2, 3)
+        config.pose.strict_inference_affinity = True
+
     return config
 
 
@@ -286,6 +299,14 @@ def _env_override(config: PipelineConfig) -> None:
         config.pose.detector_ncnn_bin_path = os.environ["STROKE_NCNN_BIN"]
     if os.environ.get("STROKE_NCNN_LIBRARY"):
         config.pose.detector_ncnn_library_path = os.environ["STROKE_NCNN_LIBRARY"]
+    if os.environ.get("STROKE_POSE_BACKEND"):
+        config.pose.pose_backend = os.environ["STROKE_POSE_BACKEND"]
+    if os.environ.get("STROKE_POSE_NCNN_PARAM"):
+        config.pose.pose_ncnn_param_path = os.environ["STROKE_POSE_NCNN_PARAM"]
+    if os.environ.get("STROKE_POSE_NCNN_BIN"):
+        config.pose.pose_ncnn_bin_path = os.environ["STROKE_POSE_NCNN_BIN"]
+    if os.environ.get("STROKE_POSE_NCNN_LIBRARY"):
+        config.pose.pose_ncnn_library_path = os.environ["STROKE_POSE_NCNN_LIBRARY"]
     if os.environ.get("STROKE_INFERENCE_CPUS"):
         config.pose.inference_cpu_affinity = tuple(
             int(value.strip()) for value in os.environ["STROKE_INFERENCE_CPUS"].split(",")

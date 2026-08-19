@@ -25,18 +25,29 @@ STD = np.asarray((58.395, 57.12, 57.375), dtype=np.float32)
 class NcnnBackend:
     def __init__(self, library: Path, param: Path, binary: Path, threads: int):
         self.lib = ctypes.CDLL(str(library.resolve()))
-        self.lib.rtmpose_ncnn_last_error.restype = ctypes.c_char_p
-        self.lib.rtmpose_ncnn_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-        self.lib.rtmpose_ncnn_create.restype = ctypes.c_void_p
-        self.lib.rtmpose_ncnn_infer.argtypes = [
+        self.production_abi = hasattr(self.lib, "stroke_rtmpose_ncnn_create")
+        prefix = "stroke_rtmpose_ncnn_" if self.production_abi else "rtmpose_ncnn_"
+        self.last_error = getattr(self.lib, prefix + "last_error")
+        self.create = getattr(self.lib, prefix + "create")
+        self.infer = getattr(self.lib, prefix + "infer")
+        self.destroy = getattr(self.lib, prefix + "destroy")
+        self.last_error.restype = ctypes.c_char_p
+        self.create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        self.create.restype = ctypes.c_void_p
+        production_args = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int,
             ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int,
         ]
-        self.lib.rtmpose_ncnn_infer.restype = ctypes.c_int
-        self.lib.rtmpose_ncnn_destroy.argtypes = [ctypes.c_void_p]
-        self.handle = self.lib.rtmpose_ncnn_create(
+        legacy_args = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_float)] * 3
+        self.infer.argtypes = production_args if self.production_abi else legacy_args
+        self.infer.restype = ctypes.c_int
+        self.destroy.argtypes = [ctypes.c_void_p]
+        self.handle = self.create(
             os.fsencode(param), os.fsencode(binary), threads
         )
         if not self.handle:
@@ -45,24 +56,30 @@ class NcnnBackend:
         self.y = np.empty((1, 26, 512), dtype=np.float32)
 
     def _error(self) -> str:
-        value = self.lib.rtmpose_ncnn_last_error()
+        value = self.last_error(self.handle) if self.production_abi else self.last_error()
         return value.decode("utf-8", errors="replace") if value else "unknown NCNN error"
 
     def run(self, tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         value = np.ascontiguousarray(tensor, dtype=np.float32)
-        code = self.lib.rtmpose_ncnn_infer(
-            self.handle,
+        pointers = (
             value.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             self.x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             self.y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
+        if self.production_abi:
+            code = self.infer(
+                self.handle, pointers[0], 3, 256, 192,
+                pointers[1], self.x.size, pointers[2], self.y.size,
+            )
+        else:
+            code = self.infer(self.handle, *pointers)
         if code != 0:
             raise RuntimeError(f"NCNN inference failed ({code}): {self._error()}")
         return self.x, self.y
 
     def close(self) -> None:
         if self.handle:
-            self.lib.rtmpose_ncnn_destroy(self.handle)
+            self.destroy(self.handle)
             self.handle = None
 
 
@@ -198,6 +215,8 @@ def main() -> int:
         inference_ms = (time.perf_counter_ns() - start) / 1_000_000.0
         start = time.perf_counter_ns()
         points, scores = decode(simcc_x, simcc_y, inverse)
+        if not np.isfinite(simcc_x).all() or not np.isfinite(simcc_y).all():
+            raise RuntimeError("Backend produced non-finite SimCC output")
         postprocess_ms = (time.perf_counter_ns() - start) / 1_000_000.0
         total_ms = (time.perf_counter_ns() - total_start) / 1_000_000.0
         checksum = float(points.sum() + scores.sum())

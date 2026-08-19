@@ -121,13 +121,33 @@ class RgbDepthVideoRecorder:
         fps: int,
         width: int,
         height: int,
-        record_rgb: bool = True,
+        record_rgb: bool = False,
         record_depth: bool = False,
         queue_capacity: int = 90,
         ready_timeout_sec: float = 5.0,
         depth_transform: Optional[Callable[[Any, float], Any]] = None,
     ) -> bool:
         self.stop()
+        if not record_rgb and not record_depth:
+            with self._lock:
+                self._record_rgb = False
+                self._record_depth = False
+                self._rgb_path = ""
+                self._depth_path = ""
+                self._metadata_path = ""
+                self._queue = None
+                self._thread = None
+                self._received = self._written = self._dropped = self._failed = 0
+                self._stop_dropped = self._queue_high_watermark = 0
+                self._rgb_frames = self._depth_frames = 0
+                self._last_write_ms = 0.0
+                self._write_samples.clear()
+                self._write_timestamps.clear()
+                self._last_error = ""
+                self._depth_transform = None
+                self._accepting = False
+                self._recording = False
+            return True
         root = Path(session_dir)
         root.mkdir(parents=True, exist_ok=True)
         with self._lock:

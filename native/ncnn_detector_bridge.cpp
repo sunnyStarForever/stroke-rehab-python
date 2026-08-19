@@ -1,5 +1,9 @@
 #include <ncnn/net.h>
 
+#include <omp.h>
+#include <pthread.h>
+#include <sched.h>
+
 #include <algorithm>
 #include <cstring>
 #include <exception>
@@ -25,6 +29,25 @@ void set_error(DetectorHandle* handle, const std::string& message) {
     if (handle != nullptr) {
         handle->error = message;
     }
+}
+
+bool bind_inference_team(DetectorHandle* handle) {
+    int failures = 0;
+    omp_set_dynamic(0);
+#pragma omp parallel num_threads(kThreads) reduction(+ : failures)
+    {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(2 + omp_get_thread_num(), &mask);
+        if (pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) != 0) {
+            failures += 1;
+        }
+    }
+    if (failures != 0) {
+        set_error(handle, "Failed to bind NCNN detector team to CPU2/CPU3");
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -90,6 +113,9 @@ int stroke_ncnn_infer(void* opaque, const float* input, int channels, int height
     }
 
     try {
+        if (!bind_inference_team(handle)) {
+            return -9;
+        }
         ncnn::Mat input_mat(width, height, channels, const_cast<float*>(input), 4u, 1);
         ncnn::Extractor extractor = handle->net.create_extractor();
         if (extractor.input("in0", input_mat) != 0) {

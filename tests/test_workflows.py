@@ -181,7 +181,8 @@ class PipelineWorkflowTests(unittest.TestCase):
         pipeline = SensorPipeline(config)
         with tempfile.TemporaryDirectory() as tmp:
             self.assertTrue(pipeline.start())
-            session = pipeline.start_recording(tmp)
+            session = pipeline.start_recording(
+                RecordingOptions(tmp, True, True, False))
             time.sleep(0.25)
             self.assertTrue(pipeline.pause_recording())
             time.sleep(0.10)
@@ -202,6 +203,26 @@ class PipelineWorkflowTests(unittest.TestCase):
             self.assertFalse(meta["record_depth"])
             self.assertGreater(meta["saved_rgb_frames"], 0)
             self.assertEqual(Path(session).parent.parent.name, "output")
+
+    def test_default_recording_skips_mp4_encoder_but_keeps_session_data(self):
+        pipeline = SensorPipeline(PipelineConfig())
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(pipeline.start())
+            session = Path(pipeline.start_recording(tmp))
+            time.sleep(0.20)
+            stats = pipeline.recording_stats()
+            pipeline.stop_recording()
+            pipeline.stop()
+            self.assertFalse((session / "rgb.mp4").exists())
+            self.assertFalse((session / "depth.avi").exists())
+            self.assertEqual(stats["rgb_path"], "")
+            self.assertEqual(stats["depth_path"], "")
+            self.assertEqual(stats["received"], 0)
+            self.assertTrue((session / "skeleton_3d.csv").exists())
+            meta = json.loads((session / "meta.json").read_text(encoding="utf-8"))
+            self.assertFalse(meta["record_rgb"])
+            self.assertFalse(meta["record_depth"])
+            self.assertIsNone(meta["rgb_video"])
 
     def test_optional_depth_video_rejects_untrusted_stub_depth(self):
         config = PipelineConfig()

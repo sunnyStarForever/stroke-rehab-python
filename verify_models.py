@@ -1,4 +1,4 @@
-"""Load the production NCNN detector and ONNX pose model for one board smoke test."""
+"""Load the configured production detector and RTMPose backend for one smoke test."""
 
 import json
 import os
@@ -46,8 +46,11 @@ def main() -> int:
             "detector_runtime": detector.runtime_info,
             "pose_loaded": pose_ok,
             "pose_path": str(pose_path),
+            "pose_runtime": pose.runtime_info,
             "affinity": affinity,
         }, ensure_ascii=False, indent=2))
+        pose.close()
+        detector.close()
         return 1
 
     tensor = np.zeros((1, 3, 256, 256), dtype=np.float32)
@@ -58,17 +61,23 @@ def main() -> int:
     roi = detected if detected.valid else BoundingBox2D(0, 0, 640, 480, 1.0, True)
     result = pose.infer(image, roi)
     report = {
+        "pose_backend_requested": config.pose.pose_backend,
         "ok": bool(
             result.model_loaded
             and len(result.keypoints) == 26
             and tuple(raw.shape) == OUTPUT_SHAPE
             and detector.runtime_info.get("threads") == 2
+            and (
+                pose.runtime_info.get("threads") == 2
+                if config.pose.pose_backend == "ncnn" else True
+            )
             and affinity.get("verified")
         ),
         "detector_loaded": detector_ok,
         "detector_runtime": detector.runtime_info,
         "detector_output_shape": list(raw.shape),
         "pose_loaded": pose_ok,
+        "pose_runtime": pose.runtime_info,
         "pose_provider": pose.session.get_providers(),
         "affinity": affinity,
         "person_detected_on_synthetic_frame": detected.valid,
@@ -77,7 +86,10 @@ def main() -> int:
         "pose_ms": result.pose_ms,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["ok"] else 1
+    exit_code = 0 if report["ok"] else 1
+    pose.close()
+    detector.close()
+    return exit_code
 
 
 if __name__ == "__main__":
