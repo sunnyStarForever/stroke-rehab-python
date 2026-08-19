@@ -190,6 +190,7 @@ class EmgConfig:
     ble_command_timeout_ms: int = 5000
     sample_rate_hz: int = 1000
     channel_count: int = 2
+    window_size: int = 1000
     raw_chunk_samples: int = 25
     strict_real_mode: bool = True
     rpmsg_enabled: bool = True

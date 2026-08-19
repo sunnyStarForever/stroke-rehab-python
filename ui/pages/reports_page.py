@@ -170,7 +170,7 @@ class ReportsPage(QWidget):
         self._csv_path = csv_path
         self._report_title.setText(f"训练报告 — {Path(session_dir).name}")
         self._btn_save.setEnabled(True)
-        self._btn_folder.setEnabled(Path(session_dir).exists())
+        self._btn_folder.setEnabled(bool(session_dir) and Path(session_dir).exists())
         self._report_subtitle.setText("正在后台生成/载入报告…")
         self._report_generation += 1
         generation = self._report_generation
@@ -534,8 +534,20 @@ th,td{{text-align:left;border-bottom:1px solid #E4EAF2;padding:10px;font-size:13
     def _open_full_report(self):
         if self._current_report_path and self._current_report_path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._current_report_path.resolve())))
-        elif self._session_dir and Path(self._session_dir).exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self._session_dir).resolve())))
+            return
+        if self._session_dir:
+            candidate = Path(self._session_dir) / "session_report.html"
+            if candidate.exists():
+                self._current_report_path = candidate
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(candidate.resolve())))
+                return
+        InfoBar.warning(
+            "报告尚未生成",
+            "当前训练记录还没有可打开的 HTML 报告，请先生成报告或等待后台生成完成。",
+            duration=4000,
+            position=InfoBarPosition.BOTTOM_RIGHT,
+            parent=self,
+        )
 
     def _webengine_unavailable_html(self) -> str:
         return """<html><head><meta charset="utf-8"><style>
@@ -582,7 +594,8 @@ h1{{color:#172033;font-size:26px;}}p{{font-size:15px;line-height:1.8;color:#6670
 
     def _open_folder(self):
         if self._session_dir and Path(self._session_dir).exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self._session_dir))
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(Path(self._session_dir).resolve())))
 
     def _default_html(self) -> str:
         return """<html><head><meta charset="utf-8"><style>

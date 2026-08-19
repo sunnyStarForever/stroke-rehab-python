@@ -65,7 +65,7 @@ class EmgRpmsgProtocolTests(unittest.TestCase):
         self.assertEqual(
             config_packet.hex(),
             "454d47310100200003003000000000000000000000000000"
-            "e8030000020000000000484400007041c800190000000000",
+            "e8030000020000000000484400007041e803190000000000",
         )
         header = EmgRpmsgProtocol.HEADER.unpack_from(config_packet)
         self.assertEqual(header[:5], (

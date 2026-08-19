@@ -11,6 +11,7 @@ ble_notify_char_uuid: "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 ble_command_timeout_ms: 5000
 sample_rate_hz: 1000
 channel_count: 2
+window_size: 1000
 raw_chunk_samples: 25
 strict_real_mode: true
 rpmsg_enabled: true

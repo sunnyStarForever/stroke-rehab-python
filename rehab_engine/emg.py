@@ -70,6 +70,7 @@ class EmgFeatureFrame:
     seq: int
     sample_rate_hz: int
     channels: Tuple[EmgChannelFeature, ...]
+    window_size: int = 0
 
     @property
     def valid(self) -> bool:
@@ -118,7 +119,9 @@ class EmgFeatureProcessor:
             or samples == 0
             or len(chunk.interleaved_samples) != channels * samples
         ):
-            return EmgFeatureFrame(chunk.host_ts_ns, chunk.seq, chunk.sample_rate_hz, ())
+            return EmgFeatureFrame(
+                chunk.host_ts_ns, chunk.seq, chunk.sample_rate_hz, (), 0
+            )
 
         features = []
         for channel in range(channels):
@@ -154,7 +157,11 @@ class EmgFeatureProcessor:
                 EmgChannelFeature(channel, rms, zcr, cv, fatigue, state)
             )
         return EmgFeatureFrame(
-            chunk.host_ts_ns, chunk.seq, chunk.sample_rate_hz, tuple(features)
+            chunk.host_ts_ns,
+            chunk.seq,
+            chunk.sample_rate_hz,
+            tuple(features),
+            int(chunk.sample_count),
         )
 
 
@@ -436,7 +443,7 @@ class EmgRpmsgProtocol:
         payload = cls.CONFIG.pack(
             float(getattr(config, "active_threshold", 800.0)),
             float(getattr(config, "noise_threshold", 15.0)),
-            max(1, min(0xFFFF, int(getattr(config, "window_size", 200)))),
+            max(1, min(0xFFFF, int(getattr(config, "window_size", 1000)))),
             raw_samples,
             0,
         )
@@ -531,7 +538,9 @@ class EmgRpmsgProtocol:
                         envelope_mean=envelope,
                     )
                 )
-        frame = EmgFeatureFrame(host_ts_ns, seq, sample_rate_hz, tuple(channels))
+        frame = EmgFeatureFrame(
+            host_ts_ns, seq, sample_rate_hz, tuple(channels), int(window_size)
+        )
         return frame if frame.valid else None
 
     @classmethod

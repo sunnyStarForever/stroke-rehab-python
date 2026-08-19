@@ -90,6 +90,9 @@ class PreviewFrame:
 
     # EMG
     emg_status: str = ""
+    emg_feature_seq: int = 0
+    emg_feature_ts_ns: int = 0
+    emg_feature_window_samples: int = 0
     emg_sample_rate_hz: int = 0
     emg_rms: List[float] = field(default_factory=list)
     emg_zcr: List[float] = field(default_factory=list)
@@ -182,6 +185,9 @@ class PreviewComposer:
                depth_frames: int = 0,
                # EMG
                emg_status: str = "",
+               emg_feature_seq: int = 0,
+               emg_feature_ts_ns: int = 0,
+               emg_feature_window_samples: int = 0,
                emg_sample_rate_hz: int = 0,
                emg_rms: Optional[List[float]] = None,
                emg_zcr: Optional[List[float]] = None,
@@ -260,6 +266,9 @@ class PreviewComposer:
         frame.depth_recorded_frames = depth_frames
 
         frame.emg_status = emg_status
+        frame.emg_feature_seq = int(emg_feature_seq or 0)
+        frame.emg_feature_ts_ns = int(emg_feature_ts_ns or 0)
+        frame.emg_feature_window_samples = int(emg_feature_window_samples or 0)
         frame.emg_sample_rate_hz = int(emg_sample_rate_hz or 0)
         frame.emg_rms = emg_rms or []
         frame.emg_zcr = emg_zcr or []

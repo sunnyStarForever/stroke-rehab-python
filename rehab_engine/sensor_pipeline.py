@@ -948,7 +948,8 @@ class SensorPipeline:
             except queue.Empty: continue
 
             self._processed += 1; self._worker_since_last += 1; self._pair_id += 1
-            (emg_status, emg_sample_rate_hz, emg_rms, emg_zcr,
+            (emg_status, emg_feature_seq, emg_feature_ts_ns,
+             emg_feature_window_samples, emg_sample_rate_hz, emg_rms, emg_zcr,
              emg_cv, emg_fatigue, emg_envelope, emg_state) = self._tick_emg(
                 int(pair.get("ts", 0))
             )
@@ -1077,6 +1078,9 @@ class SensorPipeline:
                 rgb_frames=video_stats.rgb_frames,
                 depth_frames=video_stats.depth_frames,
                 emg_status=emg_status,
+                emg_feature_seq=emg_feature_seq,
+                emg_feature_ts_ns=emg_feature_ts_ns,
+                emg_feature_window_samples=emg_feature_window_samples,
                 emg_sample_rate_hz=emg_sample_rate_hz,
                 emg_rms=emg_rms,
                 emg_zcr=emg_zcr,
@@ -1311,9 +1315,12 @@ class SensorPipeline:
             else self._emg.latest_feature()
         )
         if frame is None:
-            return self._format_emg_status(status), 0, [], [], [], [], [], []
+            return self._format_emg_status(status), 0, 0, 0, 0, [], [], [], [], [], []
         return (
             self._format_emg_status(status),
+            int(frame.seq),
+            int(frame.host_ts_ns),
+            int(getattr(frame, "window_size", 0) or 0),
             int(frame.sample_rate_hz),
             [channel.rms for channel in frame.channels],
             [channel.zcr for channel in frame.channels],
