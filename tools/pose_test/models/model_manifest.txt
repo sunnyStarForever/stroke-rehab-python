@@ -1,0 +1,5 @@
+pnnx=20260526
+ncnn_commit=305837fd4a722ebc47c5d72e72d8ec9ae970e932
+7d0075fbc44b2e696af21ac4555333fbb43405bf8dcc8d44c17c98d23818c710  /mnt/d/竞赛/jichuangsai/stroke-rehab/including/rtmpose-t/end2end.onnx
+c65ef1a8ac1a3698fb775d81e312c76e00bfd13730b5d8c45d0e1b45944a8609  /mnt/d/竞赛/jichuangsai/python_version/tools/pose_test/models/rtmpose_halpe26_fp32.ncnn.param
+e5060e294a7f25abb8213e2d42b4c5512a86901084a046c6bd72a6e4f2311a9d  /mnt/d/竞赛/jichuangsai/python_version/tools/pose_test/models/rtmpose_halpe26_fp32.ncnn.bin

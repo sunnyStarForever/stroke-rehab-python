@@ -1,0 +1,61 @@
+{
+  "engine": "onnxruntime-cpu",
+  "dataset": "Halpe200-val-body26",
+  "samples": 200,
+  "repeat": 3,
+  "measurements": 600,
+  "warmup": 10,
+  "threads": 2,
+  "cpu_affinity": [
+    2,
+    3
+  ],
+  "input_shape": [
+    1,
+    3,
+    256,
+    192
+  ],
+  "timing": {
+    "image_decode": {
+      "mean_ms": 8.357966068333331,
+      "p50_ms": 8.331666,
+      "p95_ms": 12.0213967,
+      "min_ms": 4.256283,
+      "max_ms": 17.566555
+    },
+    "preprocess": {
+      "mean_ms": 5.551432776666667,
+      "p50_ms": 5.5138685,
+      "p95_ms": 5.89645795,
+      "min_ms": 5.204605,
+      "max_ms": 6.085392
+    },
+    "inference": {
+      "mean_ms": 63.25812127333333,
+      "p50_ms": 63.259787,
+      "p95_ms": 63.365344,
+      "min_ms": 63.075739,
+      "max_ms": 63.430359
+    },
+    "postprocess": {
+      "mean_ms": 0.33954352833333334,
+      "p50_ms": 0.3365435,
+      "p95_ms": 0.38154809999999995,
+      "min_ms": 0.325152,
+      "max_ms": 0.402891
+    },
+    "e2e": {
+      "mean_ms": 77.52835662,
+      "p50_ms": 77.492805,
+      "p95_ms": 81.17706229999999,
+      "min_ms": 73.17542,
+      "max_ms": 86.899752
+    }
+  },
+  "e2e_fps": 12.898506347831317,
+  "checksum": 8688828.987304688,
+  "opencv_version": "4.6.0",
+  "platform": "Linux-6.6.63-phytium-embedded-v3.3-aarch64-with-glibc2.36",
+  "scope": "JPEG decode + bbox affine/normalize + inference + SimCC decode/inverse affine; warm page cache"
+}

@@ -1,0 +1,15 @@
+{
+  "dataset_name": "halpe200-val-body26",
+  "sample_count": 200,
+  "seed": 20260818,
+  "minimum_annotated_body_keypoints": 18,
+  "minimum_bbox_area": 4096.0,
+  "minimum_bbox_side": 32.0,
+  "halpe_val_google_drive_id": "1FdyCgro2t9_nOhTlMPjEf3c0aLOz9wi6",
+  "halpe_official_page": "https://github.com/Fang-Haoshu/Halpe-FullBody",
+  "coco_val_image_base": "http://images.cocodataset.org/val2017/",
+  "input_width": 192,
+  "input_height": 256,
+  "simcc_split_ratio": 2.0,
+  "confidence_threshold": 0.15
+}

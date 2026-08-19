@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "instances": 200,
+  "tensor_shape": [
+    200,
+    3,
+    256,
+    192
+  ],
+  "tensor_dtype": "float32",
+  "finite": true,
+  "tensor_sha256": "fc375eb418027f792a36bce82ab191b984816d71b7cb69faf5d12ff32c01f645",
+  "inverse_sha256": "b144b94da6ddf8eeac7ea28653465422d2aee5cc69323688c4ab399833f4f822",
+  "metadata_sha256": "27c487e8fd7fb85787f845edc82a16039ab586b8ebee1d4c9af2618e75a2e8c9",
+  "errors": []
+}

@@ -1,0 +1,12 @@
+cache/
+data/
+inputs/
+models/*.onnx
+models/*.bin
+models/*.param
+models/*_ncnn.py
+models/*_pnnx.py
+models/*.log
+reports/*.json
+reports/*.md
+__pycache__/
