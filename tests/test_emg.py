@@ -618,6 +618,24 @@ class _FailingSendRpmsg(_Rpmsg):
 
 
 class EmgRealPipelineTests(unittest.TestCase):
+    def test_repeated_start_does_not_open_a_second_ble_connection(self):
+        _Ch579Client.instances.clear()
+        config = EmgConfig(
+            ble_address="AA:BB:CC:DD:EE:FF",
+            raw_chunk_samples=1,
+            ble_startup_timeout_ms=2000,
+        )
+        _Ch579Client.config = config
+        manager = EmgManager(
+            config,
+            BleGattCapture(config, _Scanner, _Ch579Client),
+            _UnavailableRpmsg(),
+        )
+        self.assertTrue(manager.start())
+        self.assertTrue(manager.start())
+        self.assertEqual(len(_Ch579Client.instances), 1)
+        manager.stop()
+
     def test_runtime_rpmsg_loss_switches_the_same_chunk_to_local_features(self):
         _Ch579Client.instances.clear()
         config = EmgConfig(

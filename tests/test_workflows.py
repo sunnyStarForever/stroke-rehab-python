@@ -18,6 +18,12 @@ from rehab_engine.reporting import generate_session_report
 from rehab_engine.inference import BoundingBox2D, Keypoint2D, PoseInferenceResult
 from rehab_engine.scoring import ScoreResult
 from rehab_engine.sensor_pipeline import RecordingOptions, SensorPipeline
+from rehab_engine.emg import (
+    EmgChannelFeature,
+    EmgFeatureFrame,
+    EmgMuscleState,
+    EmgRuntimeStatus,
+)
 
 
 class CourseRunnerWorkflowTests(unittest.TestCase):
@@ -65,6 +71,72 @@ class CourseRunnerWorkflowTests(unittest.TestCase):
 
 
 class PipelineWorkflowTests(unittest.TestCase):
+    def test_emg_debug_runs_and_builds_preview_without_starting_camera(self):
+        class FakeEmgManager:
+            def __init__(self):
+                self.started = 0
+                self.stopped = 0
+                self.status = EmgRuntimeStatus(
+                    enabled=True,
+                    running=False,
+                    mode="real",
+                    capture_backend="bluez",
+                    device_profile="ch579_ads1292",
+                    feature_backend="local",
+                    message="ready",
+                )
+                self.feature = EmgFeatureFrame(
+                    host_ts_ns=time.monotonic_ns(),
+                    seq=3,
+                    sample_rate_hz=1000,
+                    channels=(EmgChannelFeature(
+                        0, rms=123.0, fatigue_index=0.25,
+                        state=EmgMuscleState.SMOOTH_FLEX),),
+                )
+
+            def start(self):
+                self.started += 1
+                self.status.running = True
+                self.status.ble_connected = True
+                self.status.message = "EMG real bluez pipeline started"
+                return True
+
+            def stop(self):
+                self.stopped += 1
+                self.status.running = False
+                self.status.ble_connected = False
+                self.status.message = "EMG stopped"
+
+            def runtime_status(self):
+                return self.status
+
+            def latest_feature(self):
+                return self.feature
+
+            def nearest_feature(self, *_args):
+                return self.feature
+
+        config = PipelineConfig()
+        config.emg.enabled = True
+        pipeline = SensorPipeline(config)
+        fake = FakeEmgManager()
+        pipeline._emg = fake
+
+        self.assertTrue(pipeline.start_emg_debug())
+        self.assertTrue(pipeline.is_emg_debug_active)
+        self.assertFalse(pipeline.is_running)
+        self.assertEqual(fake.started, 1)
+        frame = pipeline.emg_preview_frame()
+        self.assertIn("ble=connected", frame.emg_status)
+        self.assertEqual(frame.emg_rms, [123.0])
+        self.assertEqual(frame.emg_fatigue_index, [0.25])
+
+        stopped = threading.Event()
+        pipeline.stop_emg_debug(lambda ok, _message: stopped.set() if ok else None)
+        self.assertTrue(stopped.wait(3.0))
+        self.assertFalse(pipeline.is_emg_debug_active)
+        self.assertEqual(fake.stopped, 1)
+
     def test_worker_reuses_bgr_and_converts_preview_once(self):
         config = PipelineConfig()
         pipeline = SensorPipeline(config)

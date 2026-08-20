@@ -112,6 +112,7 @@ class TrainingPage(QWidget):
     score_start_finished = pyqtSignal(int, object, bool)
     shutdown_ready = pyqtSignal()
     pipeline_started = pyqtSignal(int, bool, str)
+    emg_debug_changed = pyqtSignal(int, str, bool, str)
     offline_report_ready = pyqtSignal(int, str)
     offline_report_failed = pyqtSignal(int, str)
 
@@ -128,6 +129,8 @@ class TrainingPage(QWidget):
         self._shutdown_requested = False
         self._score_generation = 0
         self._start_generation = 0
+        self._emg_debug_generation = 0
+        self._emg_debug_state = "stopped"
         self._fps_warning_active = False
         self._pipeline_warning_active = False
         self._paused_from = TrainingState.IDLE
@@ -523,6 +526,7 @@ class TrainingPage(QWidget):
         ctrl.setSpacing(10)
 
         self._btn_capture = PrimaryPushButton("开始采集")
+        self._btn_emg_debug = PushButton("仅调试肌电")
         self._btn_start = PrimaryPushButton("开始训练")
         self._btn_pause = PushButton("暂停")
         self._btn_stop = PushButton("停止")
@@ -544,9 +548,13 @@ class TrainingPage(QWidget):
             "默认关闭。开启后会额外编码并保存 rgb.mp4，可能降低相机和推理帧率。"
         )
 
-        for button in [self._btn_capture, self._btn_start, self._btn_pause, self._btn_stop,
+        for button in [self._btn_capture, self._btn_emg_debug,
+                       self._btn_start, self._btn_pause, self._btn_stop,
                        self._btn_report, self._btn_open_report]:
             button.setMinimumHeight(36)
+        self._btn_emg_debug.setMinimumWidth(120)
+        self._btn_emg_debug.setToolTip(
+            "不启动 RGB/Depth 相机，仅连接 BLE 肌电并显示实时波形")
         self._btn_start.setMinimumWidth(112)
         self._btn_report.setMinimumWidth(146)
         self._btn_stop.setMinimumWidth(132)
@@ -554,6 +562,7 @@ class TrainingPage(QWidget):
             f"PushButton{{color:{COLORS['danger']};}}")
 
         self._btn_capture.clicked.connect(self._on_start_capture)
+        self._btn_emg_debug.clicked.connect(self._on_toggle_emg_debug)
         self._btn_start.clicked.connect(self._on_start)
         self._btn_pause.clicked.connect(self._on_pause)
         self._btn_stop.clicked.connect(self._on_stop)
@@ -562,6 +571,7 @@ class TrainingPage(QWidget):
         self._btn_debug.clicked.connect(self._on_toggle_debug)
 
         ctrl.addWidget(self._btn_capture)
+        ctrl.addWidget(self._btn_emg_debug)
         ctrl.addWidget(self._btn_start)
         ctrl.addWidget(self._btn_pause)
         ctrl.addWidget(self._btn_stop)
@@ -594,6 +604,7 @@ class TrainingPage(QWidget):
         self.runtime_stopped.connect(self._on_runtime_stopped)
         self.score_start_finished.connect(self._on_score_start_finished)
         self.pipeline_started.connect(self._on_pipeline_started)
+        self.emg_debug_changed.connect(self._on_emg_debug_changed)
         self.offline_report_ready.connect(self._on_offline_report_ready)
         self.offline_report_failed.connect(self._on_offline_report_failed)
         self._pipeline.set_on_frame(self._on_pipeline_frame)
@@ -608,7 +619,20 @@ class TrainingPage(QWidget):
 
     def _update_buttons(self):
         s = self._state
-        self._btn_capture.setEnabled(s in (TrainingState.IDLE, TrainingState.FINISHED))
+        emg_debug_idle = self._emg_debug_state == "stopped"
+        self._btn_capture.setEnabled(
+            s in (TrainingState.IDLE, TrainingState.FINISHED) and emg_debug_idle)
+        self._btn_emg_debug.setEnabled(
+            s in (TrainingState.IDLE, TrainingState.FINISHED)
+            and self._emg_debug_state in ("stopped", "running"))
+        self._btn_emg_debug.setText(
+            "停止肌电调试"
+            if self._emg_debug_state == "running"
+            else "正在连接肌电…"
+            if self._emg_debug_state == "starting"
+            else "正在停止肌电…"
+            if self._emg_debug_state == "stopping"
+            else "仅调试肌电")
         self._btn_start.setEnabled(
             s == TrainingState.CAPTURING and self._pipeline.is_running)
         self._btn_start.setText("开始训练")
@@ -635,6 +659,9 @@ class TrainingPage(QWidget):
             button.setChecked(name == mode)
 
     def _on_start_capture(self):
+        if self._emg_debug_state != "stopped":
+            self._append_feedback("请先停止独立肌电调试，再启动完整采集。")
+            return
         if self._state not in (TrainingState.IDLE, TrainingState.FINISHED):
             self._append_feedback("采集已在启动或运行中，请勿重复点击。")
             return
@@ -681,6 +708,86 @@ class TrainingPage(QWidget):
 
         threading.Thread(
             target=_start_pipeline, name="pipeline-start", daemon=True).start()
+
+    def _on_toggle_emg_debug(self):
+        if self._state not in (TrainingState.IDLE, TrainingState.FINISHED):
+            self._append_feedback("完整采集或训练运行中，不能切换独立肌电调试。")
+            return
+        if self._emg_debug_state == "stopped":
+            if not self._config.emg.enabled:
+                InfoBar.warning(
+                    "肌电未启用", "请先在设置页启用肌电采集。",
+                    duration=5000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+                return
+            if (self._config.emg.capture_backend == "bluez"
+                    and not self._config.emg.ble_address.strip()):
+                InfoBar.warning(
+                    "未选择 BLE 设备", "请先在设置页扫描并选择肌电设备。",
+                    duration=5000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+                return
+            self._emg_debug_generation += 1
+            generation = self._emg_debug_generation
+            self._emg_debug_state = "starting"
+            self._update_buttons()
+            self._append_feedback("正在启动独立 EMG 调试，不会启动 RGB/Depth 相机…")
+
+            def _start_emg():
+                try:
+                    ok = self._pipeline.start_emg_debug()
+                    message = self._pipeline.emg_status.message
+                except Exception as exc:
+                    ok, message = False, str(exc)
+                try:
+                    self.emg_debug_changed.emit(generation, "start", ok, message)
+                except RuntimeError:
+                    pass
+
+            threading.Thread(
+                target=_start_emg, name="emg-debug-start", daemon=True).start()
+            return
+
+        if self._emg_debug_state == "running":
+            self._emg_debug_generation += 1
+            generation = self._emg_debug_generation
+            self._emg_debug_state = "stopping"
+            self._update_buttons()
+            self._append_feedback("正在停止独立 EMG 调试…")
+            self._pipeline.stop_emg_debug(
+                lambda ok, message: self.emg_debug_changed.emit(
+                    generation, "stop", ok, message))
+
+    def _on_emg_debug_changed(
+            self, generation: int, action: str, ok: bool, message: str):
+        if generation != self._emg_debug_generation:
+            if action == "start" and ok:
+                self._pipeline.stop_emg_debug()
+            return
+        if self._shutdown_requested:
+            if action == "start" and ok:
+                self._pipeline.stop_emg_debug()
+            return
+
+        if action == "start" and ok:
+            self._emg_debug_state = "running"
+            self._append_feedback("独立 EMG 调试已启动：BLE 已连接，实时波形正在刷新。")
+            InfoBar.success(
+                "肌电连接成功", "当前仅运行 EMG，不依赖 RGB/Depth 相机。",
+                duration=4000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+        elif action == "start":
+            self._emg_debug_state = "stopped"
+            self._append_feedback(f"独立 EMG 调试启动失败：{message}")
+            InfoBar.error(
+                "肌电连接失败", message, duration=6000,
+                position=InfoBarPosition.TOP_RIGHT, parent=self)
+        else:
+            self._emg_debug_state = "stopped"
+            self._append_feedback(
+                "独立 EMG 调试已停止。" if ok else f"肌电停止异常：{message}")
+        self._update_buttons()
+        try:
+            self._emg_panel.set_frame(self._pipeline.emg_preview_frame())
+        except Exception:
+            pass
 
     def _on_pipeline_started(self, generation: int, ok: bool, message: str):
         if generation != self._start_generation:
@@ -1257,9 +1364,12 @@ class TrainingPage(QWidget):
         if frame:
             self._preview.set_frame(frame)
 
-        # Update EMG from preview
+        # Update EMG from the camera preview during full capture, or directly
+        # from EmgManager while the camera-independent diagnostic is active.
         if frame and frame.emg_status:
             self._emg_panel.set_frame(frame)
+        elif self._emg_debug_state != "stopped":
+            self._emg_panel.set_frame(self._pipeline.emg_preview_frame())
 
     # ---- Feedback ----
 
@@ -1296,7 +1406,8 @@ class TrainingPage(QWidget):
         if self._ending:
             return
         active = (self._pipeline.is_running or self._pipeline.is_recording
-                  or self._pipeline.is_stopping)
+                  or self._pipeline.is_stopping
+                  or self._pipeline.is_emg_debug_active)
         if active:
             self._end_session(
                 TrainingState.IDLE, generate_report=False,

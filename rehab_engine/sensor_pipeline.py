@@ -96,6 +96,7 @@ class SensorPipeline:
         self._stopping = threading.Event()
         self._start_done = threading.Event()
         self._start_done.set()
+        self._emg_debug_active = threading.Event()
         self._stop_lock = threading.Lock()
         self._stop_callbacks: List[Callable[[bool, str], None]] = []
 
@@ -208,6 +209,62 @@ class SensorPipeline:
     @property
     def emg_status(self): return self._emg.runtime_status()
 
+    @property
+    def is_emg_debug_active(self) -> bool:
+        """Whether the camera-independent EMG diagnostic lifecycle is active."""
+        return self._emg_debug_active.is_set()
+
+    def start_emg_debug(self) -> bool:
+        """Start only the EMG transport and feature path, without any camera."""
+        if self._running.is_set() or self._stopping.is_set():
+            self._emit_status("EMG debug cannot start while the full pipeline is active")
+            return False
+        if self._emg_debug_active.is_set():
+            return True
+        if not bool(getattr(self._config.emg, "enabled", False)):
+            self._emit_status("EMG debug cannot start because EMG is disabled")
+            return False
+
+        self._start_done.clear()
+        self._emg_debug_active.set()
+        try:
+            ok = self._emg.start()
+            if not ok:
+                self._emg_debug_active.clear()
+                self._emit_status(self._emg.runtime_status().message)
+                return False
+            self._emit_status("EMG-only debug started without RGB/Depth camera")
+            return True
+        except Exception:
+            self._emg_debug_active.clear()
+            raise
+        finally:
+            self._start_done.set()
+
+    def stop_emg_debug(self, on_complete: Optional[Callable[[bool, str], None]] = None) -> None:
+        """Asynchronously stop a camera-independent EMG diagnostic session."""
+        if self._running.is_set() and not self._emg_debug_active.is_set():
+            if on_complete:
+                on_complete(False, "Full pipeline owns the EMG connection")
+            return
+        self.stop(on_complete)
+
+    def emg_preview_frame(self) -> PreviewFrame:
+        """Build a UI snapshot even when no RGB/Depth preview frames exist."""
+        (status, sample_rate_hz, rms, zcr, cv, fatigue,
+         envelope, state) = self._tick_emg()
+        return PreviewFrame(
+            host_ts_ns=time.monotonic_ns(),
+            emg_status=status,
+            emg_sample_rate_hz=sample_rate_hz,
+            emg_rms=rms,
+            emg_zcr=zcr,
+            emg_cv=cv,
+            emg_fatigue_index=fatigue,
+            emg_envelope_mean=envelope,
+            emg_state=state,
+        )
+
     def start_action_recording(self, action_dir: str) -> bool:
         """Start EMG artifacts for one course action, matching the original layout."""
         return self._emg.start_recording(action_dir)
@@ -219,6 +276,10 @@ class SensorPipeline:
 
     def start(self) -> bool:
         if self._running.is_set() or self._stopping.is_set():
+            return False
+        if self._emg_debug_active.is_set():
+            self._emit_status(
+                "ERROR: stop EMG-only debug before starting the full pipeline")
             return False
         if self._camera_status == "stop_error":
             self._emit_status(
@@ -303,7 +364,8 @@ class SensorPipeline:
                 self._stop_callbacks.append(on_complete)
             if self._stopping.is_set():
                 return
-            if not self._running.is_set() and not self._recording:
+            if (not self._running.is_set() and not self._recording
+                    and not self._emg_debug_active.is_set()):
                 call_immediately = True
             else:
                 self._stopping.set()
@@ -357,6 +419,7 @@ class SensorPipeline:
         self._last_pose_time = 0.0
         self._camera_status = "stop_error" if errors else "stopped"
         self._camera_error = "; ".join(errors)
+        self._emg_debug_active.clear()
         self._stopping.clear()
         success = not errors
         message = self._camera_error or "Pipeline stopped"

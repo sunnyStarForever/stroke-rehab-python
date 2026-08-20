@@ -13,6 +13,7 @@ if os.name != "nt" and not os.environ.get("DISPLAY"):
 from PyQt5.QtWidgets import QApplication
 
 from rehab_engine._stub import PipelineConfig
+from rehab_engine.preview import PreviewFrame
 from ui.pages.training_page import TrainingPage, TrainingState
 
 
@@ -25,6 +26,9 @@ class _FakePipeline:
         self.is_stopping = False
         self.is_recording = False
         self.start_calls = 0
+        self.emg_debug_start_calls = 0
+        self.emg_debug_stop_calls = 0
+        self.is_emg_debug_active = False
         self.record_calls = 0
         self.session_dir = session_dir
         self.camera_status = {"error": ""}
@@ -35,6 +39,31 @@ class _FakePipeline:
         self.start_calls += 1
         self.is_running = True
         return True
+
+    @property
+    def emg_status(self):
+        return mock.Mock(message="EMG real bluez pipeline started")
+
+    def start_emg_debug(self):
+        self.emg_debug_start_calls += 1
+        self.is_emg_debug_active = True
+        return True
+
+    def stop_emg_debug(self, on_complete=None):
+        self.emg_debug_stop_calls += 1
+        self.is_emg_debug_active = False
+        if on_complete:
+            on_complete(True, "EMG stopped")
+
+    def emg_preview_frame(self):
+        return PreviewFrame(
+            emg_status=(
+                "mode=real profile=ch579_ads1292 features=local "
+                + ("ble=connected EMG running" if self.is_emg_debug_active
+                   else "ble=off EMG stopped")),
+            emg_sample_rate_hz=1000,
+            emg_rms=[120.0] if self.is_emg_debug_active else [],
+        )
 
     def start_recording(self, _root):
         self.record_calls += 1
@@ -93,6 +122,22 @@ class StagedTrainingStateTests(unittest.TestCase):
         self.assertEqual(self.fake.start_calls, 1)
         self.assertEqual(self.fake.record_calls, 1)
         self.assertEqual(self.page._state, TrainingState.TRAINING)
+
+    def test_emg_debug_connects_without_starting_camera_pipeline(self):
+        self.page._on_toggle_emg_debug()
+        self._wait_for(lambda: self.page._emg_debug_state == "running")
+        self.assertEqual(self.fake.emg_debug_start_calls, 1)
+        self.assertEqual(self.fake.start_calls, 0)
+        self.assertFalse(self.page._btn_capture.isEnabled())
+        self.assertEqual(self.page._btn_emg_debug.text(), "停止肌电调试")
+
+        self.page._refresh_preview()
+        self.assertEqual(self.page._emg_panel._status_dot.text(), "已连接")
+
+        self.page._on_toggle_emg_debug()
+        self._wait_for(lambda: self.page._emg_debug_state == "stopped")
+        self.assertEqual(self.fake.emg_debug_stop_calls, 1)
+        self.assertTrue(self.page._btn_capture.isEnabled())
 
     def test_capture_frames_do_not_reach_scoring_or_csv(self):
         self.page._update_state(TrainingState.CAPTURING)

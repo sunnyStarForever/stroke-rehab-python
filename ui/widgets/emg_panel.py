@@ -319,21 +319,27 @@ class EmgPanel(SimpleCardWidget):
         status = frame.emg_status or "肌电未接入"
         lowered = status.lower()
 
-        if any(token in lowered for token in ("waiting", "error", "failed", "mock")):
+        if any(token in lowered for token in ("error", "failed", "mock")):
             self._status_label.setText("肌电：等待真实设备数据")
             self._status_label.setStyleSheet("color: #B45309;")
             self._status_dot.setText("等待中")
             self._status_dot.setStyleSheet(pill_style("warning"))
-        elif "real" in lowered or "connected" in lowered:
+        elif "ble=connected" in lowered:
             self._status_label.setText("肌电：真实链路正常")
             self._status_label.setStyleSheet("color: #27AE60;")
             self._status_dot.setText("已连接")
             self._status_dot.setStyleSheet(pill_style("success"))
-        elif "disabled" in lowered or not status.strip():
+        elif "mode=disabled" in lowered or not status.strip():
             self._status_label.setText("肌电：未启用")
             self._status_label.setStyleSheet("color: #9AA8B4;")
             self._status_dot.setText("未启用")
             self._status_dot.setStyleSheet(pill_style("neutral"))
+        elif "ble=off" in lowered or "waiting" in lowered or "connecting" in lowered:
+            self._status_label.setText(
+                "肌电调试已停止" if "stopped" in lowered else "肌电：正在等待 BLE 数据")
+            self._status_label.setStyleSheet("color: #B45309;")
+            self._status_dot.setText("未连接" if "stopped" in lowered else "等待中")
+            self._status_dot.setStyleSheet(pill_style("warning"))
         else:
             self._status_label.setText(status[:80])
             self._status_label.setStyleSheet("color: #1F2933;")

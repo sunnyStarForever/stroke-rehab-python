@@ -1379,6 +1379,9 @@ class EmgManager:
         self._status_callback = callback
 
     def start(self) -> bool:
+        if self._running.is_set():
+            self._emit_status("EMG pipeline is already running")
+            return True
         enabled = bool(getattr(self._config, "enabled", False))
         profile = str(getattr(self._config, "ble_device_profile", "esp32_emg")).lower()
         backend = str(getattr(self._config, "capture_backend", "serial")).lower()
