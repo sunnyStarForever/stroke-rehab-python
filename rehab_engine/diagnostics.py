@@ -209,12 +209,29 @@ def run_diagnostics(config=None) -> Diagnostics:
     else:
         rpmsg = Path(str(getattr(emg, "rpmsg_ctrl_device", "/dev/rpmsg_ctrl0")))
         backend = str(getattr(emg, "capture_backend", "serial")).lower()
-        capture_ok = (backend == "bluez" or Path(str(
-            getattr(emg, "serial_device", "/dev/rfcomm0"))).exists())
+        profile = str(getattr(emg, "ble_device_profile", "esp32_emg"))
+        if backend == "bluez":
+            prefix_field = (
+                "ch579_ble_name_prefix" if profile == "ch579_ads1292" else "ble_name_prefix"
+            )
+            capture_ok = bool(
+                str(getattr(emg, "ble_address", "")).strip()
+                or str(getattr(emg, prefix_field, "")).strip()
+            )
+        else:
+            capture_ok = Path(str(
+                getattr(emg, "serial_device", "/dev/rfcomm0")
+            )).exists()
+        local_fallback = bool(getattr(emg, "local_feature_fallback", True))
+        link_ok = capture_ok and (rpmsg.exists() or local_fallback)
+        fallback_note = "，RPMsg 缺失时使用本机肌电特征计算" if local_fallback else ""
+        strict = bool(getattr(emg, "strict_real_mode", False))
+        diag_state = "OK" if link_ok else ("ERROR" if strict else "WARN")
         diagnostics.add(
-            "EMG 真实链路", "OK" if rpmsg.exists() and capture_ok else "ERROR",
-            f"backend={backend}, rpmsg={rpmsg}",
-            "启动 remoteproc/rpmsg_char 并连接 BLE 或 RFCOMM" if not (rpmsg.exists() and capture_ok) else "")
+            "EMG 真实链路", diag_state,
+            f"backend={backend}, profile={profile}, rpmsg={rpmsg}{fallback_note}",
+            "请先在设置页扫描并选择 BLE 设备；如禁用本机回退则还需启动 remoteproc/rpmsg_char"
+            if not link_ok else "")
 
     voice = getattr(config, "voice", None)
     if voice is not None and not bool(getattr(voice, "enabled", True)):

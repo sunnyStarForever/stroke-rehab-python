@@ -181,11 +181,11 @@ class EmgFeatureDialog(QDialog):
         title_box = QVBoxLayout()
         title = QLabel("肌电特征实时波形")
         title.setObjectName("sectionTitle")
-        hint = CaptionLabel(
+        self._hint = CaptionLabel(
             "左右分别显示通道一 / 通道二；每个通道展示均方根强度、过零率、波动系数、疲劳指数与包络均值趋势")
-        hint.setStyleSheet(f"color:{COLORS['muted']};")
+        self._hint.setStyleSheet(f"color:{COLORS['muted']};")
         title_box.addWidget(title)
-        title_box.addWidget(hint)
+        title_box.addWidget(self._hint)
         header.addLayout(title_box, 1)
         self._sample_rate = QLabel("采样率：—")
         self._sample_rate.setStyleSheet(pill_style("primary"))
@@ -222,6 +222,16 @@ class EmgFeatureDialog(QDialog):
         self._status.setText(f"肌电状态：{frame.emg_status or '未接入'}")
 
         states = list(getattr(frame, "emg_state", []) or [])
+        single_channel = (
+            "profile=ch579_ads1292" in str(getattr(frame, "emg_status", "")).lower()
+            or len(getattr(frame, "emg_rms", []) or []) == 1
+        )
+        self._channels[1].setVisible(not single_channel)
+        self._hint.setText(
+            "显示 EMG1 的均方根强度、过零率、波动系数、疲劳指数与包络均值趋势"
+            if single_channel
+            else "左右分别显示通道一 / 通道二；每个通道展示均方根强度、过零率、波动系数、疲劳指数与包络均值趋势"
+        )
         for index, widget in enumerate(self._channels):
             values = {
                 "rms": _value_at(frame.emg_rms, index),
@@ -261,7 +271,7 @@ class EmgPanel(SimpleCardWidget):
         header.addStretch()
         self._btn_features = PushButton("查看肌电曲线")
         self._btn_features.setFixedHeight(28)
-        self._btn_features.setToolTip("弹出大窗口查看两个肌电通道的实时特征曲线")
+        self._btn_features.setToolTip("弹出大窗口查看肌电通道的实时特征曲线")
         self._btn_features.clicked.connect(self._open_feature_dialog)
         header.addWidget(self._btn_features)
         self._status_dot = QLabel("未连接")
@@ -275,17 +285,18 @@ class EmgPanel(SimpleCardWidget):
         layout.addWidget(self._status_label)
 
         self._waveform = EmgWaveform(self)
-        self._waveform.setToolTip("小波形展示最近一段时间两个肌电通道的均方根强度变化，用于快速观察当前发力是否稳定。")
+        self._waveform.setToolTip("小波形展示最近一段时间肌电通道的均方根强度变化，用于快速观察当前发力是否稳定。")
         layout.addWidget(self._waveform)
-        waveform_hint = CaptionLabel("小波形：最近肌电均方根强度变化，蓝色为通道一，绿色为通道二")
-        waveform_hint.setStyleSheet(f"color:{COLORS['muted']};")
-        waveform_hint.setWordWrap(True)
-        layout.addWidget(waveform_hint)
+        self._waveform_hint = CaptionLabel("小波形：最近肌电均方根强度变化，蓝色为通道一，绿色为通道二")
+        self._waveform_hint.setStyleSheet(f"color:{COLORS['muted']};")
+        self._waveform_hint.setWordWrap(True)
+        layout.addWidget(self._waveform_hint)
 
         self._ch_bars = []
         for ch_name in ["通道一", "通道二"]:
             row = QHBoxLayout()
-            row.addWidget(BodyLabel(ch_name))
+            row_label = BodyLabel(ch_name)
+            row.addWidget(row_label)
             bar = QProgressBar()
             bar.setRange(0, 3000)
             bar.setValue(0)
@@ -296,7 +307,7 @@ class EmgPanel(SimpleCardWidget):
             val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             row.addWidget(val)
             layout.addLayout(row)
-            self._ch_bars.append((bar, val))
+            self._ch_bars.append((row_label, bar, val))
 
         self._fatigue_label = CaptionLabel("疲劳指数：—")
         self._fatigue_label.setStyleSheet(f"color:{COLORS['muted']};")
@@ -328,6 +339,12 @@ class EmgPanel(SimpleCardWidget):
             self._status_label.setStyleSheet("color: #1F2933;")
 
         rms_values = frame.emg_rms or []
+        single_channel = "profile=ch579_ads1292" in lowered or len(rms_values) == 1
+        self._waveform_hint.setText(
+            "小波形：最近 EMG1 均方根强度变化"
+            if single_channel
+            else "小波形：最近肌电均方根强度变化，蓝色为通道一，绿色为通道二"
+        )
         self._waveform.add_sample(rms_values)
         fatigue_values = frame.emg_fatigue_index or []
         if fatigue_values:
@@ -335,7 +352,11 @@ class EmgPanel(SimpleCardWidget):
             self._fatigue_label.setText(f"疲劳指数：{fatigue_text}")
         else:
             self._fatigue_label.setText("疲劳指数：—")
-        for i, (bar, val_label) in enumerate(self._ch_bars):
+        for i, (row_label, bar, val_label) in enumerate(self._ch_bars):
+            visible = not (single_channel and i == 1)
+            row_label.setVisible(visible)
+            bar.setVisible(visible)
+            val_label.setVisible(visible)
             if i < len(rms_values):
                 v = int(rms_values[i])
                 bar.setValue(min(v, 3000))

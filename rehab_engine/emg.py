@@ -30,11 +30,21 @@ class EmgMuscleState(IntEnum):
 
 
 @dataclass(frozen=True)
+class EmgImuSample:
+    """Optional raw six-axis sample carried by the CH579 BLE frame."""
+
+    gyro: Tuple[int, int, int]
+    accel: Tuple[int, int, int]
+    trailer: bytes = b""
+
+
+@dataclass(frozen=True)
 class EmgRawSample:
     host_ts_ns: int
     packet_seq: int
     sample_index: int
     channels: Tuple[int, ...]
+    imu: Optional[EmgImuSample] = None
 
 
 @dataclass(frozen=True)
@@ -297,6 +307,8 @@ class EmgRuntimeStatus:
     mode: str = "disabled"
     link_state: str = "disabled"
     capture_backend: str = "serial"
+    device_profile: str = "esp32_emg"
+    feature_backend: str = "disabled"
     message: str = "EMG disabled"
     raw_samples: int = 0
     raw_chunks: int = 0
@@ -367,6 +379,100 @@ class EmgBleNotifyParser:
 
     def reset_sequence(self) -> None:
         self._last_sequence = None
+
+
+class Ch579EmgImuNotifyParser:
+    """Reassemble and parse the CH579 + ADS1292 + ICM20948 notify stream.
+
+    The device example defines a 26-byte frame starting with ``AA AA``.  Six
+    big-endian int16 IMU axes are followed by EMG1 and EMG2 as signed 24-bit
+    big-endian values.  Only EMG1 is exposed to the rehabilitation EMG path.
+    The final six bytes are preserved as an opaque trailer until the firmware
+    protocol documents their meaning.
+    """
+
+    FRAME_HEADER = b"\xaa\xaa"
+    FRAME_BYTES = 26
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._next_sequence = 0
+        self.discarded_bytes = 0
+        self.frames = 0
+
+    @staticmethod
+    def _signed_int24(value: bytes) -> int:
+        return int.from_bytes(value, byteorder="big", signed=True)
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._next_sequence = 0
+        self.discarded_bytes = 0
+        self.frames = 0
+
+    def feed(
+        self,
+        payload: bytes,
+        arrival_ts_ns: int,
+        sample_rate_hz: int,
+        include_imu: bool = False,
+    ) -> List[EmgRawSample]:
+        if not payload or arrival_ts_ns <= 0 or sample_rate_hz <= 0:
+            return []
+        self._buffer.extend(payload)
+        parsed = []
+        while len(self._buffer) >= len(self.FRAME_HEADER):
+            start = self._buffer.find(self.FRAME_HEADER)
+            if start < 0:
+                # Keep a trailing 0xAA because it may be the first header byte
+                # split across two BLE notifications.
+                keep = 1 if self._buffer[-1:] == b"\xaa" else 0
+                discarded = len(self._buffer) - keep
+                self.discarded_bytes += discarded
+                if keep:
+                    self._buffer[:] = self._buffer[-1:]
+                else:
+                    self._buffer.clear()
+                break
+            if start:
+                del self._buffer[:start]
+                self.discarded_bytes += start
+            if len(self._buffer) < self.FRAME_BYTES:
+                break
+            frame = bytes(self._buffer[:self.FRAME_BYTES])
+            del self._buffer[:self.FRAME_BYTES]
+            imu_values = struct.unpack(">6h", frame[2:14])
+            emg1 = self._signed_int24(frame[14:17])
+            imu = None
+            if include_imu:
+                imu = EmgImuSample(
+                    gyro=tuple(imu_values[:3]),
+                    accel=tuple(imu_values[3:]),
+                    trailer=frame[20:26],
+                )
+            parsed.append(
+                EmgRawSample(
+                    host_ts_ns=arrival_ts_ns,
+                    packet_seq=self._next_sequence,
+                    sample_index=0,
+                    channels=(emg1,),
+                    imu=imu,
+                )
+            )
+            self._next_sequence = (self._next_sequence + 1) & 0xFFFFFFFF
+            self.frames += 1
+
+        # A notification can contain several frames.  Reconstruct their sample
+        # times backwards from the common host arrival time to avoid assigning
+        # identical timestamps to a complete BLE burst.
+        if len(parsed) > 1:
+            interval_ns = 1_000_000_000 // sample_rate_hz
+            first_ts_ns = max(0, arrival_ts_ns - interval_ns * (len(parsed) - 1))
+            parsed = [
+                replace(sample, host_ts_ns=first_ts_ns + index * interval_ns)
+                for index, sample in enumerate(parsed)
+            ]
+        return parsed
 
 
 @dataclass(frozen=True)
@@ -783,6 +889,7 @@ class BleGattCapture:
         self._scanner_cls = scanner_cls
         self._client_cls = client_cls
         self._parser = EmgBleNotifyParser()
+        self._ch579_parser = Ch579EmgImuNotifyParser()
         self._sample_callback: Optional[Callable[[EmgRawSample], None]] = None
         self._status_callback: Optional[Callable[[str], None]] = None
         self._thread: Optional[threading.Thread] = None
@@ -791,6 +898,8 @@ class BleGattCapture:
         self._running = threading.Event()
         self._connected = threading.Event()
         self._streaming = threading.Event()
+        self._startup_done = threading.Event()
+        self._startup_ok = False
         self._lock = threading.Lock()
         self.invalid_payloads = 0
         self.dropped_packets = 0
@@ -805,7 +914,7 @@ class BleGattCapture:
 
     def start(self, on_sample, on_status=None) -> bool:
         if self._running.is_set():
-            return True
+            return self._streaming.is_set()
         self._sample_callback = on_sample
         self._status_callback = on_status
         if self._scanner_cls is None or self._client_cls is None:
@@ -817,20 +926,35 @@ class BleGattCapture:
             self._scanner_cls = BleakScanner
             self._client_cls = BleakClient
         required = (
-            "ble_command_rx_uuid",
-            "ble_status_tx_uuid",
-            "ble_notify_char_uuid",
+            ("ch579_control_char_uuid", "ch579_data_char_uuid")
+            if self._profile() == "ch579_ads1292"
+            else ("ble_command_rx_uuid", "ble_status_tx_uuid", "ble_notify_char_uuid")
         )
         if any(not str(getattr(self._config, name, "")).strip() for name in required):
-            self._emit("EMG BLE configuration is missing command/status/data UUIDs")
+            self._emit(f"EMG BLE {self._profile()} configuration is missing required UUIDs")
             return False
         self._parser.reset_sequence()
+        self._ch579_parser.reset()
         self._reset_diagnostics()
+        self._startup_done.clear()
+        self._startup_ok = False
         self._running.set()
         self._thread = threading.Thread(
             target=self._thread_main, name="emg-ble-gatt", daemon=True
         )
         self._thread.start()
+        timeout_seconds = max(
+            2.0,
+            int(getattr(self._config, "ble_startup_timeout_ms", 15000)) / 1000.0,
+        )
+        if not self._startup_done.wait(timeout_seconds):
+            self.status_timeouts += 1
+            self._emit(f"EMG BLE startup timeout after {timeout_seconds:.1f}s")
+            self.stop()
+            return False
+        if not self._startup_ok:
+            self.stop()
+            return False
         return True
 
     def stop(self) -> None:
@@ -839,7 +963,11 @@ class BleGattCapture:
         if loop is not None and stop_event is not None and loop.is_running():
             loop.call_soon_threadsafe(stop_event.set)
         if self._thread and self._thread is not threading.current_thread():
-            self._thread.join(timeout=self._command_timeout_seconds() + 2.0)
+            startup_timeout = max(
+                2.0,
+                int(getattr(self._config, "ble_startup_timeout_ms", 15000)) / 1000.0,
+            )
+            self._thread.join(timeout=max(self._command_timeout_seconds(), startup_timeout) + 2.0)
         self._thread = None
         self._connected.clear()
         self._streaming.clear()
@@ -851,6 +979,7 @@ class BleGattCapture:
             self.command_errors += 1
             self._emit(f"EMG BLE failed: {exc}")
         finally:
+            self._startup_done.set()
             self._running.clear()
             self._connected.clear()
             self._streaming.clear()
@@ -864,6 +993,16 @@ class BleGattCapture:
         if target is None:
             self._emit("EMG BLE device not found")
             return
+
+        async with self._client_cls(target) as client:
+            self._connected.set()
+            if self._profile() == "ch579_ads1292":
+                await self._run_ch579(client)
+            else:
+                await self._run_esp32(client)
+
+    async def _run_esp32(self, client) -> None:
+        """Run the original ESP32 command/status/data GATT contract."""
 
         start_ack = asyncio.Event()
         stop_ack = asyncio.Event()
@@ -900,49 +1039,131 @@ class BleGattCapture:
                 for sample in samples:
                     self._sample_callback(sample)
 
-        async with self._client_cls(target) as client:
-            self._connected.set()
-            status_uuid = str(self._config.ble_status_tx_uuid)
-            data_uuid = str(self._config.ble_notify_char_uuid)
-            command_uuid = str(self._config.ble_command_rx_uuid)
-            await client.start_notify(status_uuid, on_status)
-            await client.start_notify(data_uuid, on_data)
+        status_uuid = str(self._config.ble_status_tx_uuid)
+        data_uuid = str(self._config.ble_notify_char_uuid)
+        command_uuid = str(self._config.ble_command_rx_uuid)
+        await client.start_notify(status_uuid, on_status)
+        await client.start_notify(data_uuid, on_data)
+        try:
+            await client.write_gatt_char(command_uuid, b"START_EMG", response=True)
+            self._emit("EMG BLE START_EMG sent; waiting for EMG_START_OK")
             try:
-                await client.write_gatt_char(command_uuid, b"START_EMG", response=True)
-                self._emit("EMG BLE START_EMG sent; waiting for EMG_START_OK")
-                try:
-                    await asyncio.wait_for(start_ack.wait(), self._command_timeout_seconds())
-                except asyncio.TimeoutError:
-                    self.status_timeouts += 1
-                    self._emit("EMG BLE timeout waiting for EMG_START_OK")
-                    return
-                await self._stop_async.wait()
+                await asyncio.wait_for(start_ack.wait(), self._command_timeout_seconds())
+            except asyncio.TimeoutError:
+                self.status_timeouts += 1
+                self._emit("EMG BLE timeout waiting for EMG_START_OK")
+                return
+            self._startup_ok = True
+            self._startup_done.set()
+            await self._stop_async.wait()
+            self._streaming.clear()
+            try:
+                await client.write_gatt_char(command_uuid, b"STOP_EMG", response=True)
+                self._emit("EMG BLE STOP_EMG sent; waiting for EMG_STOP_OK")
+                await asyncio.wait_for(stop_ack.wait(), self._command_timeout_seconds())
+                self._emit("EMG BLE stopped: EMG_STOP_OK")
+            except asyncio.TimeoutError:
+                self.status_timeouts += 1
+                self._emit("EMG BLE stopped without EMG_STOP_OK")
+            except Exception as exc:
+                self.command_errors += 1
+                self._emit(f"EMG BLE STOP_EMG failed: {exc}")
+        finally:
+            await client.stop_notify(data_uuid)
+            await client.stop_notify(status_uuid)
+
+    async def _run_ch579(self, client) -> None:
+        """Run the CH579 FFE1 control + FFE4 streaming contract."""
+        data_uuid = str(self._config.ch579_data_char_uuid)
+        control_uuid = str(self._config.ch579_control_char_uuid)
+        first_data = asyncio.Event()
+
+        def on_data(_sender, payload: bytearray) -> None:
+            if not self._streaming.is_set():
+                return
+            discarded_before = self._ch579_parser.discarded_bytes
+            samples = self._ch579_parser.feed(
+                bytes(payload),
+                time.monotonic_ns(),
+                self._sample_rate_hz(),
+                include_imu=bool(getattr(self._config, "ble_imu_enabled", False)),
+            )
+            if self._ch579_parser.discarded_bytes > discarded_before:
+                self.invalid_payloads += 1
+            if self._sample_callback:
+                for sample in samples:
+                    self._sample_callback(sample)
+            if samples:
+                first_data.set()
+
+        await client.start_notify(data_uuid, on_data)
+        try:
+            # This firmware has no independent status characteristic or ACK.
+            # A successful GATT write is therefore the start confirmation.
+            self._streaming.set()
+            try:
+                await client.write_gatt_char(control_uuid, b"1", response=True)
+            except Exception:
                 self._streaming.clear()
+                raise
+            try:
+                first_data_timeout = max(
+                    0.1,
+                    int(getattr(self._config, "ble_first_data_timeout_ms", 3000))
+                    / 1000.0,
+                )
+                await asyncio.wait_for(first_data.wait(), first_data_timeout)
+            except asyncio.TimeoutError:
+                self.status_timeouts += 1
+                self._streaming.clear()
+                self._emit(
+                    "EMG BLE CH579 connected but no valid data frame was received"
+                )
                 try:
-                    await client.write_gatt_char(command_uuid, b"STOP_EMG", response=True)
-                    self._emit("EMG BLE STOP_EMG sent; waiting for EMG_STOP_OK")
-                    await asyncio.wait_for(stop_ack.wait(), self._command_timeout_seconds())
-                    self._emit("EMG BLE stopped: EMG_STOP_OK")
-                except asyncio.TimeoutError:
-                    self.status_timeouts += 1
-                    self._emit("EMG BLE stopped without EMG_STOP_OK")
-                except Exception as exc:
-                    self.command_errors += 1
-                    self._emit(f"EMG BLE STOP_EMG failed: {exc}")
-            finally:
-                await client.stop_notify(data_uuid)
-                await client.stop_notify(status_uuid)
+                    await client.write_gatt_char(control_uuid, b"2", response=True)
+                except Exception:
+                    pass
+                return
+            self._startup_ok = True
+            self._startup_done.set()
+            self._emit("EMG BLE CH579 streaming started (command 1)")
+            await self._stop_async.wait()
+            self._streaming.clear()
+            await client.write_gatt_char(control_uuid, b"2", response=True)
+            self._emit("EMG BLE CH579 stopped (command 2)")
+        finally:
+            await client.stop_notify(data_uuid)
 
     async def _resolve_target(self):
         address = str(getattr(self._config, "ble_address", "")).strip()
         if address:
             return address
-        prefix = str(getattr(self._config, "ble_name_prefix", "ESP32_EMG"))
+        prefix_field = (
+            "ch579_ble_name_prefix"
+            if self._profile() == "ch579_ads1292"
+            else "ble_name_prefix"
+        )
+        prefix = str(getattr(self._config, prefix_field, "")).strip()
+        if not prefix:
+            self._emit(
+                "EMG BLE device is not selected; scan and select the CH579 device in settings"
+            )
+            return None
         devices = await self._scanner_cls.discover(timeout=4.0)
         for device in devices:
             if str(getattr(device, "name", "") or "").startswith(prefix):
                 return device
         return None
+
+    def _profile(self) -> str:
+        value = str(getattr(self._config, "ble_device_profile", "esp32_emg")).strip().lower()
+        aliases = {
+            "esp32": "esp32_emg",
+            "legacy": "esp32_emg",
+            "ch579": "ch579_ads1292",
+            "ch579_emg": "ch579_ads1292",
+        }
+        return aliases.get(value, value or "esp32_emg")
 
     def _sample_rate_hz(self) -> int:
         return max(1, int(getattr(self._config, "sample_rate_hz", 1000)))
@@ -1140,9 +1361,11 @@ class EmgManager:
             enabled=bool(getattr(config, "enabled", False)),
             mode="real" if bool(getattr(config, "enabled", False)) else "disabled",
             capture_backend=str(getattr(config, "capture_backend", "serial")),
+            device_profile=str(getattr(config, "ble_device_profile", "esp32_emg")),
         )
         self._lock = threading.Lock()
         self._running = threading.Event()
+        self._local_feature_active = False
         self._feature_callback: Optional[Callable[[EmgFeatureFrame], None]] = None
         self._status_callback: Optional[Callable[[EmgRuntimeStatus], None]] = None
         self._pending_values: List[int] = []
@@ -1157,6 +1380,12 @@ class EmgManager:
 
     def start(self) -> bool:
         enabled = bool(getattr(self._config, "enabled", False))
+        profile = str(getattr(self._config, "ble_device_profile", "esp32_emg")).lower()
+        backend = str(getattr(self._config, "capture_backend", "serial")).lower()
+        if backend == "bluez" and profile in ("ch579", "ch579_emg", "ch579_ads1292"):
+            # The CH579 device has two ADC channels on air, but this application
+            # intentionally retains EMG1 only.
+            self._config.channel_count = 1
         with self._lock:
             self._status = EmgRuntimeStatus(
                 enabled=enabled,
@@ -1164,6 +1393,7 @@ class EmgManager:
                 mode="real" if enabled else "disabled",
                 link_state="disabled",
                 capture_backend=str(getattr(self._config, "capture_backend", "serial")),
+                device_profile=str(getattr(self._config, "ble_device_profile", "esp32_emg")),
             )
         if not enabled:
             self._emit_status("EMG disabled")
@@ -1171,14 +1401,25 @@ class EmgManager:
         self._running.set()
         self._fusion.clear()
         backend = str(getattr(self._config, "capture_backend", "serial")).lower()
-        if not self._rpmsg.connect():
+        rpmsg_requested = bool(getattr(self._config, "rpmsg_enabled", True))
+        rpmsg_connected = self._rpmsg.connect() if rpmsg_requested else False
+        self._local_feature_active = not rpmsg_connected and bool(
+            getattr(self._config, "local_feature_fallback", True)
+        )
+        if not rpmsg_connected and not self._local_feature_active:
             self._running.clear()
             self._set_failed("EMG real mode failed because RPMsg is unavailable")
             return False
         with self._lock:
             self._status.running = True
-            self._status.rpmsg_connected = True
+            self._status.rpmsg_connected = rpmsg_connected
+            self._status.feature_backend = "rpmsg" if rpmsg_connected else "local"
             self._status.link_state = "real-connecting"
+        if self._local_feature_active:
+            reason = "disabled" if not rpmsg_requested else "unavailable"
+            self._emit_status(
+                f"EMG RPMsg {reason}; local feature processing fallback is active"
+            )
         capture_started = (
             self._ble.start(self._handle_raw_sample, self._handle_transport_status)
             if backend == "bluez"
@@ -1186,6 +1427,7 @@ class EmgManager:
         )
         if not capture_started:
             self._rpmsg.close()
+            self._local_feature_active = False
             self._running.clear()
             self._set_failed(f"EMG {backend} backend failed to start")
             return False
@@ -1197,6 +1439,7 @@ class EmgManager:
         self._ble.stop()
         self._serial.stop()
         self._rpmsg.close()
+        self._local_feature_active = False
         with self._lock:
             self._status.running = False
             self._status.ble_connected = False
@@ -1279,9 +1522,19 @@ class EmgManager:
     def _handle_raw_sample(self, sample: EmgRawSample) -> None:
         chunk = None
         self._recorder.record_raw_sample(sample)
+        processing_channels = sample.channels
+        profile = str(getattr(self._config, "ble_device_profile", "esp32_emg")).lower()
+        backend = str(getattr(self._config, "capture_backend", "serial")).lower()
+        if backend == "bluez" and profile in ("ch579", "ch579_emg", "ch579_ads1292"):
+            shift = max(0, min(23, int(getattr(self._config, "ch579_emg_shift_bits", 8))))
+            processing_channels = tuple(int(value) >> shift for value in sample.channels[:1])
         with self._lock:
             self._status.raw_samples += 1
-            if self._rpmsg.is_connected:
+            if (
+                self._rpmsg.is_connected
+                or self._local_feature_active
+                or bool(getattr(self._config, "local_feature_fallback", True))
+            ):
                 channel_count = max(
                     1, min(EmgRpmsgProtocol.MAX_CHANNELS, int(getattr(self._config, "channel_count", 2)))
                 )
@@ -1289,7 +1542,7 @@ class EmgManager:
                     self._pending_ts_ns = sample.host_ts_ns
                     self._pending_seq = sample.packet_seq
                 self._pending_values.extend(
-                    sample.channels[index] if index < len(sample.channels) else 0
+                    processing_channels[index] if index < len(processing_channels) else 0
                     for index in range(channel_count)
                 )
                 target = max(
@@ -1309,9 +1562,45 @@ class EmgManager:
                     )
                     self._pending_values.clear()
         if chunk is not None:
-            if self._rpmsg.send_raw_chunk(chunk):
+            use_local = self._local_feature_active
+            if (
+                not use_local
+                and not self._rpmsg.is_connected
+                and bool(getattr(self._config, "local_feature_fallback", True))
+            ):
+                self._local_feature_active = True
+                use_local = True
+                with self._lock:
+                    self._status.rpmsg_connected = False
+                    self._status.feature_backend = "local"
+                self._emit_status(
+                    "EMG RPMsg disconnected; switched to local feature processing"
+                )
+            if not use_local and self._rpmsg.is_connected:
+                if self._rpmsg.send_raw_chunk(chunk):
+                    with self._lock:
+                        self._status.raw_chunks += 1
+                    return
+                if bool(getattr(self._config, "local_feature_fallback", True)):
+                    self._rpmsg.close()
+                    self._local_feature_active = True
+                    use_local = True
+                    with self._lock:
+                        self._status.rpmsg_connected = False
+                        self._status.feature_backend = "local"
+                        self._status.rpmsg_errors += 1
+                    self._emit_status(
+                        "EMG RPMsg link lost; switched to local feature processing"
+                    )
+            if use_local:
+                frame = EmgFeatureProcessor.process(
+                    chunk,
+                    float(getattr(self._config, "active_threshold", 800.0)),
+                    float(getattr(self._config, "noise_threshold", 15.0)),
+                )
                 with self._lock:
                     self._status.raw_chunks += 1
+                self._publish_feature(frame)
             else:
                 with self._lock:
                     self._status.rpmsg_errors += 1
@@ -1360,9 +1649,11 @@ class EmgManager:
 __all__ = [
     "BleGattCapture",
     "BleSequenceResult",
+    "Ch579EmgImuNotifyParser",
     "EmgBleNotifyParser",
     "EmgChannelFeature",
     "EmgFeatureFrame",
+    "EmgImuSample",
     "EmgManager",
     "EmgMuscleState",
     "EmgRawSample",

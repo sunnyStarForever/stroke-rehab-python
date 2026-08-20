@@ -1381,6 +1381,8 @@ class SensorPipeline:
     def _format_emg_status(status) -> str:
         return (
             f"mode={status.mode} "
+            f"profile={getattr(status, 'device_profile', 'unknown')} "
+            f"features={getattr(status, 'feature_backend', 'unknown')} "
             f"rpmsg={'connected' if status.rpmsg_connected else 'off'} "
             f"ble={'connected' if status.ble_connected else 'off'} "
             f"{status.message}"

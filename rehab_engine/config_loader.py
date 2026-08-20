@@ -201,6 +201,23 @@ def load_pipeline_config(
     # --- Environment variable overrides ---
     _env_override(config)
 
+    profile = str(getattr(config.emg, "ble_device_profile", "esp32_emg")).strip().lower()
+    profile = {
+        "esp32": "esp32_emg",
+        "legacy": "esp32_emg",
+        "ch579": "ch579_ads1292",
+        "ch579_emg": "ch579_ads1292",
+    }.get(profile, profile or "esp32_emg")
+    if profile not in ("esp32_emg", "ch579_ads1292"):
+        raise ValueError(f"unsupported EMG BLE device profile: {profile!r}")
+    config.emg.ble_device_profile = profile
+    config.emg.sample_rate_hz = max(1, min(5000, int(config.emg.sample_rate_hz)))
+    config.emg.ch579_emg_shift_bits = max(
+        0, min(23, int(getattr(config.emg, "ch579_emg_shift_bits", 8)))
+    )
+    if profile == "ch579_ads1292" and str(config.emg.capture_backend).lower() == "bluez":
+        config.emg.channel_count = 1
+
     # The production NCNN artifact has a fixed graph shape and was benchmarked
     # only with two threads on the two FTC664 cores.  Old settings files may
     # contain detector_input_size=320, so these are deployment invariants rather
@@ -269,6 +286,16 @@ def _env_override(config: PipelineConfig) -> None:
         config.emg.serial_device = os.environ["STROKE_EMG_SERIAL_DEVICE"]
     if os.environ.get("STROKE_EMG_BLE_ADDRESS"):
         config.emg.ble_address = os.environ["STROKE_EMG_BLE_ADDRESS"]
+    if os.environ.get("STROKE_EMG_BLE_PROFILE"):
+        config.emg.ble_device_profile = os.environ["STROKE_EMG_BLE_PROFILE"]
+    if os.environ.get("STROKE_EMG_BLE_IMU"):
+        config.emg.ble_imu_enabled = os.environ["STROKE_EMG_BLE_IMU"] in (
+            "1", "true", "True"
+        )
+    if os.environ.get("STROKE_EMG_LOCAL_FALLBACK"):
+        config.emg.local_feature_fallback = os.environ[
+            "STROKE_EMG_LOCAL_FALLBACK"
+        ] in ("1", "true", "True")
     if os.environ.get("STROKE_EMG_STRICT_REAL"):
         config.emg.strict_real_mode = os.environ["STROKE_EMG_STRICT_REAL"] in (
             "1", "true", "True"

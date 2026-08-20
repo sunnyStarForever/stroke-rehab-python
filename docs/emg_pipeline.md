@@ -35,6 +35,28 @@ ESP32
 
 数据 notify 必须严格为 204 字节：4 字节 uint32 packet sequence，随后是 25 组双通道 int32。Python 会重建每个样本的主机时间戳，并记录丢包、重复包、乱序包及 uint32 回绕。
 
+### CH579 + ADS1292 + ICM20948 设备
+
+设置页选择“CH579 + ADS1292（仅 EMG1）”后，BlueZ 后端使用另一套 GATT 协议：
+
+- 数据特征：`0000ffe4-0000-1000-8000-00805f9b34fb`
+- 控制特征：`0000ffe1-0000-1000-8000-00805f9b34fb`
+- 启动命令：ASCII `1`
+- 停止命令：ASCII `2`
+- 数据按字节流缓存并重组为 `AA AA` 开头的 26 字节帧
+- 帧内六轴 IMU 为大端 int16；EMG1/EMG2 为大端有符号 24 位整数
+- 康复肌电链路只保留 EMG1，EMG2 不发送到 RPMsg
+- `emg_raw.csv` 保留完整 24 位 EMG1；发送 CPU1 前默认右移 8 位，转换到 RPMsg int16 动态范围
+
+“记录六轴 IMU”关闭时，IMU 字段解析后丢弃；开启时追加写入 `emg_raw.csv` 的
+`gyro_*`、`accel_*` 和 `device_trailer_hex` 列。当前设备固件仍会在 BLE 空口发送完整帧，
+该选项不改变固件传输内容。帧尾最后六个字节因示例协议未说明，暂以十六进制原样保存。
+
+CH579、BlueZ 和单通道 EMG1 现在是默认配置。BLE 启动会等待真实 GATT 连接、启动命令写入成功，
+并收到第一帧可解析数据，而不是只确认后台线程创建。CPU1 RPMsg 可用时继续由 CPU1 计算特征；RPMsg 不可用或运行中断开时，
+默认自动切换到 Python 本机特征计算。默认 `strict_real_mode: false`，所以 BLE 未连接会明确显示肌电
+链路失败，但不会阻止相机、骨骼和训练主流程启动。
+
 ## 串口 / RFCOMM
 
 `serial` 后端使用 pyserial 打开 `serial_device`，按行解析：
@@ -47,7 +69,7 @@ EMG,<uint32 seq>,<int32 ch0>,<int32 ch1>
 
 ## RPMsg v1
 
-Python 在 Linux 上通过 rpmsg-char 创建 endpoint，并严格匹配 CPU1 固件 `emg_protocol.h` 的 v1 小端协议：32 字节公共头、固定结构 CONFIG/RAW_CHUNK/FEATURE/HEARTBEAT/ERROR 包以及 int16 原始采样。endpoint 打开后，Python 先发送 CONFIG；只有收到带 `CFG1` 标志的 HEARTBEAT 确认后才发送原始数据。CPU1 ERROR 包会显示具体错误码、detail 和消息。启用肌电后默认要求 RPMsg 与采集端都启动成功；`strict_real_mode: true` 时启动失败会直接报告错误，不会生成模拟数据。
+Python 在 Linux 上通过 rpmsg-char 创建 endpoint，并严格匹配 CPU1 固件 `emg_protocol.h` 的 v1 小端协议：32 字节公共头、固定结构 CONFIG/RAW_CHUNK/FEATURE/HEARTBEAT/ERROR 包以及 int16 原始采样。endpoint 打开后，Python 先发送 CONFIG；只有收到带 `CFG1` 标志的 HEARTBEAT 确认后才发送原始数据。CPU1 ERROR 包会显示具体错误码、detail 和消息。`local_feature_fallback: true` 时，RPMsg 不可用不会阻断真实 BLE 采集；需要强制依赖 CPU1 时可关闭本机回退并启用 `strict_real_mode: true`。
 
 CPU1/remoteproc 必须先启动，并生成配置中的控制与数据设备，例如：
 
@@ -69,6 +91,21 @@ ble_address: ""
 strict_real_mode: true
 ```
 
+CH579（仅 EMG1，可选记录 IMU）：
+
+```yaml
+enabled: true
+capture_backend: "bluez"
+ble_device_profile: "ch579_ads1292"
+ble_address: "设备 MAC 地址"
+ble_imu_enabled: true
+ch579_emg_shift_bits: 8
+local_feature_fallback: true
+sample_rate_hz: 1000
+channel_count: 1
+strict_real_mode: false
+```
+
 串口 / 已绑定 RFCOMM：
 
 ```yaml
@@ -79,7 +116,7 @@ serial_baud_rate: 460800
 strict_real_mode: true
 ```
 
-完整参数见 `configs/emg.yaml`。环境变量 `STROKE_EMG_ENABLED`、`STROKE_EMG_CAPTURE_BACKEND`、`STROKE_EMG_SERIAL_DEVICE`、`STROKE_EMG_BLE_ADDRESS` 和 `STROKE_EMG_STRICT_REAL` 可覆盖常用部署项。
+完整参数见 `configs/emg.yaml`。环境变量 `STROKE_EMG_ENABLED`、`STROKE_EMG_CAPTURE_BACKEND`、`STROKE_EMG_SERIAL_DEVICE`、`STROKE_EMG_BLE_ADDRESS`、`STROKE_EMG_LOCAL_FALLBACK` 和 `STROKE_EMG_STRICT_REAL` 可覆盖常用部署项。
 
 ## 验证
 

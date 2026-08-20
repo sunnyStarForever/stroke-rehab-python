@@ -1,14 +1,19 @@
 import struct
 import sys
+import csv
+import json
+import tempfile
 import time
 import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace
+from pathlib import Path
 from unittest import mock
 
 from rehab_engine import EmgConfig
 from rehab_engine.emg import (
     BleGattCapture,
+    Ch579EmgImuNotifyParser,
     EmgBleNotifyParser,
     EmgChannelFeature,
     EmgFeatureFrame,
@@ -17,12 +22,15 @@ from rehab_engine.emg import (
     EmgBluetoothDevice,
     EmgBluetoothScanResult,
     EmgManager,
+    EmgImuSample,
     EmgMuscleState,
+    EmgRawSample,
     EmgRawChunk,
     EmgRpmsgClient,
     EmgRpmsgProtocol,
     SerialEmgCapture,
 )
+from rehab_engine.recorder import EmgRecorder
 
 
 def _payload(sequence=7):
@@ -30,6 +38,20 @@ def _payload(sequence=7):
     for index in range(25):
         values.extend((index * 10, -index * 10))
     return struct.pack("<I50i", sequence, *values)
+
+
+def _int24(value):
+    return int(value).to_bytes(3, byteorder="big", signed=True)
+
+
+def _ch579_frame(emg1=0x123400, emg2=-123, trailer=b"\x01\x02\x03\x04\x05\x06"):
+    return (
+        b"\xaa\xaa"
+        + struct.pack(">6h", 1, -2, 3, -4, 5, -6)
+        + _int24(emg1)
+        + _int24(emg2)
+        + trailer
+    )
 
 
 class EmgBleNotifyParserTests(unittest.TestCase):
@@ -53,6 +75,40 @@ class EmgBleNotifyParserTests(unittest.TestCase):
         self.assertEqual(wrapped.dropped, 2)
         self.assertTrue(parser.observe_sequence(1).duplicate)
         self.assertTrue(parser.observe_sequence(0).out_of_order)
+
+
+class Ch579EmgImuNotifyParserTests(unittest.TestCase):
+    def test_reassembles_stream_keeps_only_emg1_and_optionally_attaches_imu(self):
+        parser = Ch579EmgImuNotifyParser()
+        first = _ch579_frame(0x123400, -900)
+        second = _ch579_frame(-256, 700, b"ABCDEF")
+        self.assertEqual(parser.feed(b"noise" + first[:9], 900_000_000, 1000), [])
+        samples = parser.feed(
+            first[9:] + second,
+            1_000_000_000,
+            1000,
+            include_imu=True,
+        )
+        self.assertEqual(len(samples), 2)
+        self.assertEqual(samples[0].channels, (0x123400,))
+        self.assertEqual(samples[1].channels, (-256,))
+        self.assertEqual(samples[0].host_ts_ns, 999_000_000)
+        self.assertEqual(samples[1].host_ts_ns, 1_000_000_000)
+        self.assertEqual(samples[0].imu.gyro, (1, -2, 3))
+        self.assertEqual(samples[0].imu.accel, (-4, 5, -6))
+        self.assertEqual(samples[1].imu.trailer, b"ABCDEF")
+        self.assertGreaterEqual(parser.discarded_bytes, 5)
+
+    def test_imu_can_be_discarded_without_changing_emg(self):
+        parser = Ch579EmgImuNotifyParser()
+        samples = parser.feed(
+            _ch579_frame(32767, -32768),
+            1_000_000_000,
+            1000,
+            include_imu=False,
+        )
+        self.assertEqual(samples[0].channels, (32767,))
+        self.assertIsNone(samples[0].imu)
 
 
 class EmgRpmsgProtocolTests(unittest.TestCase):
@@ -282,12 +338,55 @@ class _Client:
             status(1, bytearray(b"EMG_STOP_OK"))
 
 
+class _Ch579Client:
+    instances = []
+
+    def __init__(self, target):
+        self.target = target
+        self.callbacks = {}
+        self.commands = []
+        self.__class__.instances.append(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return False
+
+    async def start_notify(self, uuid, callback):
+        self.callbacks[uuid] = callback
+
+    async def stop_notify(self, uuid):
+        self.callbacks.pop(uuid, None)
+
+    async def write_gatt_char(self, uuid, value, response=True):
+        self.commands.append(bytes(value))
+        if value == b"1":
+            data_uuid = self.config.ch579_data_char_uuid
+            frame = _ch579_frame(0x123400, -999)
+            self.callbacks[data_uuid](1, bytearray(frame[:11]))
+            self.callbacks[data_uuid](1, bytearray(frame[11:]))
+
+
+class _FailingCh579Client(_Ch579Client):
+    async def write_gatt_char(self, uuid, value, response=True):
+        self.commands.append(bytes(value))
+        if value == b"1":
+            raise OSError("device rejected start")
+
+
+class _SilentCh579Client(_Ch579Client):
+    async def write_gatt_char(self, uuid, value, response=True):
+        self.commands.append(bytes(value))
+
+
 class BleGattCaptureTests(unittest.TestCase):
     def setUp(self):
         _Client.instances.clear()
         self.config = EmgConfig(
             enabled=True,
             capture_backend="bluez",
+            ble_device_profile="esp32_emg",
             ble_service_uuid="service",
             ble_command_rx_uuid="command",
             ble_status_tx_uuid="status",
@@ -311,8 +410,65 @@ class BleGattCaptureTests(unittest.TestCase):
         self.assertTrue(any("EMG_START_OK" in item for item in statuses))
         self.assertTrue(any("EMG_STOP_OK" in item for item in statuses))
 
+    def test_ch579_profile_uses_commands_1_and_2_and_publishes_emg1_only(self):
+        _Ch579Client.instances.clear()
+        config = EmgConfig(
+            enabled=True,
+            capture_backend="bluez",
+            ble_device_profile="ch579_ads1292",
+            ble_address="AA:BB:CC:DD:EE:FF",
+            ble_imu_enabled=True,
+            ch579_emg_shift_bits=8,
+        )
+        _Ch579Client.config = config
+        samples, statuses = [], []
+        capture = BleGattCapture(config, _Scanner, _Ch579Client)
+        self.assertTrue(capture.start(samples.append, statuses.append))
+        deadline = time.monotonic() + 2.0
+        while not samples and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0].channels, (0x123400,))
+        self.assertIsNotNone(samples[0].imu)
+        capture.stop()
+        self.assertEqual(_Ch579Client.instances[0].commands, [b"1", b"2"])
+        self.assertTrue(any("CH579 streaming started" in item for item in statuses))
+
+    def test_ch579_start_reports_real_gatt_command_failure(self):
+        config = EmgConfig(
+            ble_address="AA:BB:CC:DD:EE:FF",
+            ble_command_timeout_ms=1000,
+            ble_startup_timeout_ms=2000,
+        )
+        _FailingCh579Client.config = config
+        statuses = []
+        capture = BleGattCapture(config, _Scanner, _FailingCh579Client)
+        self.assertFalse(capture.start(lambda _sample: None, statuses.append))
+        self.assertTrue(any("device rejected start" in item for item in statuses))
+
+    def test_ch579_start_requires_a_valid_first_data_frame(self):
+        config = EmgConfig(
+            ble_address="AA:BB:CC:DD:EE:FF",
+            ble_first_data_timeout_ms=100,
+            ble_startup_timeout_ms=2000,
+        )
+        _SilentCh579Client.config = config
+        statuses = []
+        capture = BleGattCapture(config, _Scanner, _SilentCh579Client)
+        self.assertFalse(capture.start(lambda _sample: None, statuses.append))
+        self.assertTrue(any("no valid data frame" in item for item in statuses))
+
 
 class EmgManagerTests(unittest.TestCase):
+    def test_ch579_bluez_is_the_default_profile(self):
+        config = EmgConfig()
+        self.assertTrue(config.enabled)
+        self.assertEqual(config.capture_backend, "bluez")
+        self.assertEqual(config.ble_device_profile, "ch579_ads1292")
+        self.assertEqual(config.channel_count, 1)
+        self.assertTrue(config.local_feature_fallback)
+        self.assertFalse(config.strict_real_mode)
+
     def test_disabled_mode_does_not_start_capture_or_publish_features(self):
         manager = EmgManager(EmgConfig(enabled=False))
         self.assertTrue(manager.start())
@@ -322,6 +478,36 @@ class EmgManagerTests(unittest.TestCase):
         self.assertEqual(status.link_state, "disabled")
         self.assertFalse(status.running)
         self.assertIsNone(manager.latest_feature())
+
+
+class EmgRecorderImuTests(unittest.TestCase):
+    def test_optional_imu_is_appended_to_raw_csv_and_counted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            recorder = EmgRecorder()
+            self.assertTrue(recorder.start(temporary))
+            recorder.record_raw_sample(
+                EmgRawSample(
+                    1_000_000_000,
+                    7,
+                    0,
+                    (123,),
+                    EmgImuSample((1, 2, 3), (4, 5, 6), b"ABCDEF"),
+                )
+            )
+            recorder.stop()
+            with (Path(temporary) / "emg_raw.csv").open(
+                newline="", encoding="utf-8"
+            ) as stream:
+                row = next(csv.DictReader(stream))
+            summary = json.loads(
+                (Path(temporary) / "emg_summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(row["ch0"], "123")
+            self.assertEqual(row["ch1"], "")
+            self.assertEqual(row["gyro_y"], "2")
+            self.assertEqual(row["accel_z"], "6")
+            self.assertEqual(row["device_trailer_hex"], b"ABCDEF".hex())
+            self.assertEqual(summary["imu_rows"], 1)
 
 
 class _FakeSerialPort:
@@ -404,11 +590,101 @@ class _Rpmsg:
         return True
 
 
+class _UnavailableRpmsg:
+    is_connected = False
+    invalid_feature_packets = 0
+    protocol_errors = 0
+
+    def set_on_feature(self, callback):
+        self.on_feature = callback
+
+    def set_on_status(self, callback):
+        self.on_status = callback
+
+    def connect(self):
+        return False
+
+    def close(self):
+        pass
+
+    def send_raw_chunk(self, chunk):
+        raise AssertionError("RPMsg must not be used during local fallback")
+
+
+class _FailingSendRpmsg(_Rpmsg):
+    def send_raw_chunk(self, chunk):
+        self.is_connected = False
+        return False
+
+
 class EmgRealPipelineTests(unittest.TestCase):
+    def test_runtime_rpmsg_loss_switches_the_same_chunk_to_local_features(self):
+        _Ch579Client.instances.clear()
+        config = EmgConfig(
+            ble_address="AA:BB:CC:DD:EE:FF",
+            raw_chunk_samples=1,
+            ble_startup_timeout_ms=2000,
+        )
+        _Ch579Client.config = config
+        rpmsg = _FailingSendRpmsg()
+        manager = EmgManager(
+            config,
+            BleGattCapture(config, _Scanner, _Ch579Client),
+            rpmsg,
+        )
+        self.assertTrue(manager.start())
+        status = manager.runtime_status()
+        feature = manager.latest_feature()
+        manager.stop()
+        self.assertIsNotNone(feature)
+        self.assertEqual(status.feature_backend, "local")
+        self.assertGreaterEqual(status.rpmsg_errors, 1)
+
+    def test_ch579_runs_end_to_end_with_local_features_when_rpmsg_is_unavailable(self):
+        _Ch579Client.instances.clear()
+        config = EmgConfig(
+            ble_address="AA:BB:CC:DD:EE:FF",
+            raw_chunk_samples=1,
+            ble_command_timeout_ms=1000,
+            ble_startup_timeout_ms=2000,
+        )
+        _Ch579Client.config = config
+        capture = BleGattCapture(config, _Scanner, _Ch579Client)
+        manager = EmgManager(config, capture, _UnavailableRpmsg())
+        self.assertTrue(manager.start())
+        status = manager.runtime_status()
+        feature = manager.latest_feature()
+        manager.stop()
+        self.assertIsNotNone(feature)
+        self.assertEqual(len(feature.channels), 1)
+        self.assertEqual(status.feature_backend, "local")
+        self.assertFalse(status.rpmsg_connected)
+        self.assertEqual(status.link_state, "real-ok")
+
+    def test_ch579_raw_csv_value_is_scaled_only_for_cpu1(self):
+        config = EmgConfig(
+            enabled=True,
+            capture_backend="bluez",
+            ble_device_profile="ch579_ads1292",
+            channel_count=1,
+            raw_chunk_samples=1,
+            ch579_emg_shift_bits=8,
+        )
+        rpmsg = _Rpmsg()
+        rpmsg.is_connected = True
+        manager = EmgManager(config, rpmsg_client=rpmsg)
+        manager._handle_raw_sample(
+            EmgRawSample(1_000_000_000, 1, 0, (0x123400,))
+        )
+        self.assertEqual(len(rpmsg.chunks), 1)
+        self.assertEqual(rpmsg.chunks[0].channel_count, 1)
+        self.assertEqual(rpmsg.chunks[0].interleaved_samples, (0x1234,))
+
     def test_ble_samples_are_chunked_then_cpu1_features_are_published(self):
         config = EmgConfig(
             enabled=True,
             capture_backend="bluez",
+            ble_device_profile="esp32_emg",
             ble_command_rx_uuid="command",
             ble_status_tx_uuid="status",
             ble_notify_char_uuid="data",

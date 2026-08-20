@@ -36,6 +36,11 @@ _DEPTH_RESOLUTIONS = ["640x480", "320x240", "1280x720"]
 # of substituting mock frames.
 _FPS_VALUES = ["30"]
 _EMG_BACKENDS = ["bluez", "serial"]
+_EMG_PROFILE_LABELS = {
+    "原 ESP32 双通道协议": "esp32_emg",
+    "CH579 + ADS1292（仅 EMG1）": "ch579_ads1292",
+}
+_EMG_PROFILE_VALUES = {value: label for label, value in _EMG_PROFILE_LABELS.items()}
 _REPORT_RENDER_LABELS = {
     "内置浏览器（效果最佳，资源占用较高）": "webengine",
     "系统浏览器打开完整报告（软件内更轻量）": "external",
@@ -239,6 +244,32 @@ class SettingsPage(ScrollArea):
         emg_row1.addWidget(self._emg_serial, 1)
         emg_layout.addLayout(emg_row1)
 
+        emg_profile_row = QHBoxLayout()
+        self._emg_profile = ComboBox()
+        self._emg_profile.addItems(list(_EMG_PROFILE_LABELS))
+        self._emg_sample_rate = SpinBox()
+        self._emg_sample_rate.setRange(1, 5000)
+        self._emg_sample_rate.setSuffix(" Hz")
+        self._emg_shift_bits = SpinBox()
+        self._emg_shift_bits.setRange(0, 23)
+        self._emg_shift_bits.setSuffix(" bit")
+        self._emg_shift_bits.setToolTip("CH579 原始 24 位 EMG1 发送到 CPU1 前的算术右移位数")
+        self._emg_keep_imu = SwitchButton()
+        self._emg_keep_imu.setText("记录六轴 IMU")
+        emg_profile_row.addWidget(BodyLabel("设备协议"))
+        emg_profile_row.addWidget(self._emg_profile, 1)
+        emg_profile_row.addWidget(BodyLabel("采样率"))
+        emg_profile_row.addWidget(self._emg_sample_rate)
+        emg_profile_row.addWidget(BodyLabel("缩放"))
+        emg_profile_row.addWidget(self._emg_shift_bits)
+        emg_profile_row.addWidget(self._emg_keep_imu)
+        emg_layout.addLayout(emg_profile_row)
+        imu_hint = CaptionLabel(
+            "CH579 固件仍会发送完整 26 字节帧；此选项只控制上位机是否把六轴 IMU 写入 emg_raw.csv。"
+        )
+        imu_hint.setWordWrap(True)
+        emg_layout.addWidget(imu_hint)
+
         emg_ble_row = QHBoxLayout()
         self._emg_ble_device = EditableComboBox()
         self._emg_ble_device.setPlaceholderText("BLE 名称或 MAC 地址")
@@ -315,6 +346,13 @@ class SettingsPage(ScrollArea):
 
         self._emg_enabled.setChecked(c.emg.enabled)
         self._emg_backend.setCurrentText(c.emg.capture_backend)
+        profile = str(getattr(c.emg, "ble_device_profile", "esp32_emg"))
+        self._emg_profile.setCurrentText(
+            _EMG_PROFILE_VALUES.get(profile, _EMG_PROFILE_VALUES["esp32_emg"])
+        )
+        self._emg_keep_imu.setChecked(bool(getattr(c.emg, "ble_imu_enabled", False)))
+        self._emg_sample_rate.setValue(int(getattr(c.emg, "sample_rate_hz", 1000)))
+        self._emg_shift_bits.setValue(int(getattr(c.emg, "ch579_emg_shift_bits", 8)))
         self._emg_serial.setText(c.emg.serial_device)
         self._emg_ble_device.setCurrentText(c.emg.ble_address)
         self._emg_rpmsg_ctrl.setText(c.emg.rpmsg_ctrl_device)
@@ -359,6 +397,14 @@ class SettingsPage(ScrollArea):
 
         c.emg.enabled = self._emg_enabled.isChecked()
         c.emg.capture_backend = self._emg_backend.currentText()
+        c.emg.ble_device_profile = _EMG_PROFILE_LABELS.get(
+            self._emg_profile.currentText(), "esp32_emg"
+        )
+        c.emg.ble_imu_enabled = self._emg_keep_imu.isChecked()
+        c.emg.sample_rate_hz = self._emg_sample_rate.value()
+        c.emg.ch579_emg_shift_bits = self._emg_shift_bits.value()
+        if c.emg.capture_backend == "bluez" and c.emg.ble_device_profile == "ch579_ads1292":
+            c.emg.channel_count = 1
         c.emg.serial_device = self._emg_serial.text().strip()
         selected_ble = self._emg_ble_device.currentText().strip()
         c.emg.ble_address = self._ble_devices.get(selected_ble, selected_ble)
@@ -453,6 +499,14 @@ class SettingsPage(ScrollArea):
         c.device.enable_hardware_d2c = self._hw_d2c.isChecked()
         c.emg.enabled = self._emg_enabled.isChecked()
         c.emg.capture_backend = self._emg_backend.currentText()
+        c.emg.ble_device_profile = _EMG_PROFILE_LABELS.get(
+            self._emg_profile.currentText(), "esp32_emg"
+        )
+        c.emg.ble_imu_enabled = self._emg_keep_imu.isChecked()
+        c.emg.sample_rate_hz = self._emg_sample_rate.value()
+        c.emg.ch579_emg_shift_bits = self._emg_shift_bits.value()
+        if c.emg.capture_backend == "bluez" and c.emg.ble_device_profile == "ch579_ads1292":
+            c.emg.channel_count = 1
         c.emg.serial_device = self._emg_serial.text().strip()
         selected_ble = self._emg_ble_device.currentText().strip()
         c.emg.ble_address = self._ble_devices.get(selected_ble, selected_ble)

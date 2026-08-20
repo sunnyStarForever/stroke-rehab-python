@@ -824,6 +824,7 @@ class EmgRecorder:
         self._feat_csv: Optional[TextIO] = None
         self._feat_writer: Any = None
         self._raw_count: int = 0
+        self._imu_count: int = 0
         self._feat_count: int = 0
         self._feature_frames: int = 0
         self._state_counts = {name: 0 for name in ("REST", "SMOOTH_FLEX", "TREMOR", "FATIGUE")}
@@ -853,13 +854,17 @@ class EmgRecorder:
             self._action_dir = ad
             self._raw_writer = csv.writer(self._raw_csv)
             self._raw_writer.writerow(
-                ["timestamp_ns", "packet_seq", "sample_index", "ch0", "ch1", "source_mode"]
+                [
+                    "timestamp_ns", "packet_seq", "sample_index", "ch0", "ch1", "source_mode",
+                    "gyro_x", "gyro_y", "gyro_z", "accel_x", "accel_y", "accel_z",
+                    "device_trailer_hex",
+                ]
             )
             self._feat_writer = csv.writer(self._feat_csv)
             self._feat_writer.writerow(
                 ["timestamp_ns", "seq", "ch", "rms", "zcr", "cv", "fatigue_index", "state"]
             )
-            self._raw_count = self._feat_count = self._feature_frames = 0
+            self._raw_count = self._imu_count = self._feat_count = self._feature_frames = 0
             self._state_counts = {name: 0 for name in self._state_counts}
             self._rms_sum = self._max_rms = self._fatigue_sum = 0.0
             self._channel_rms = {0: [0, 0.0], 1: [0, 0.0]}
@@ -892,7 +897,7 @@ class EmgRecorder:
             self._final_status = status
 
     def record_raw(self, timestamp_ns: int, seq: int, channels: List[int]) -> None:
-        self._record_raw(timestamp_ns, seq, 0, channels)
+        self._record_raw(timestamp_ns, seq, 0, channels, None)
 
     def record_raw_sample(self, sample: Any) -> None:
         self._record_raw(
@@ -900,16 +905,33 @@ class EmgRecorder:
             sample.packet_seq,
             sample.sample_index,
             list(sample.channels),
+            getattr(sample, "imu", None),
         )
 
-    def _record_raw(self, timestamp_ns: int, seq: int, sample_index: int, channels: List[int]) -> None:
+    def _record_raw(
+        self,
+        timestamp_ns: int,
+        seq: int,
+        sample_index: int,
+        channels: List[int],
+        imu: Any = None,
+    ) -> None:
         with self._lock:
             if not self._raw_writer:
                 return
             values = list(channels[:2])
-            values.extend([0] * (2 - len(values)))
+            values.extend([""] * (2 - len(values)))
+            imu_values = ["", "", "", "", "", "", ""]
+            if imu is not None:
+                gyro = list(getattr(imu, "gyro", ()))[:3]
+                accel = list(getattr(imu, "accel", ()))[:3]
+                if len(gyro) == 3 and len(accel) == 3:
+                    trailer = bytes(getattr(imu, "trailer", b""))
+                    imu_values = gyro + accel + [trailer.hex()]
+                    self._imu_count += 1
             self._raw_writer.writerow(
                 [timestamp_ns, seq, sample_index, values[0], values[1], self._source_mode]
+                + imu_values
             )
             self._raw_count += 1
             if self._raw_count % 256 == 0:
@@ -979,6 +1001,8 @@ class EmgRecorder:
         summary = {
             "source_mode": self._source_mode,
             "capture_backend": self._capture_backend,
+            "device_profile": str(getattr(status, "device_profile", "unknown")),
+            "feature_backend": str(getattr(status, "feature_backend", "unknown")),
             "strict_real_mode": self._strict_real_mode,
             "strict_validation_passed": strict_passed,
             "link_state": link_state,
@@ -990,6 +1014,7 @@ class EmgRecorder:
             "ble_command_errors": int(getattr(status, "ble_command_errors", 0)),
             "ble_status_timeouts": int(getattr(status, "ble_status_timeouts", 0)),
             "raw_rows": self._raw_count,
+            "imu_rows": self._imu_count,
             "feature_frames": self._feature_frames,
             "feature_rows": self._feat_count,
             "active_ratio": (

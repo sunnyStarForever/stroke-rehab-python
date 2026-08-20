@@ -189,8 +189,8 @@ class VoiceConfig:
 
 @dataclass
 class EmgConfig:
-    enabled: bool = False
-    capture_backend: str = "serial"  # serial / bluez
+    enabled: bool = True
+    capture_backend: str = "bluez"  # serial / bluez
     serial_device: str = "/dev/rfcomm0"
     serial_baud_rate: int = 115200
     ble_name_prefix: str = "ESP32_EMG"
@@ -200,11 +200,23 @@ class EmgConfig:
     ble_status_tx_uuid: str = ""
     ble_notify_char_uuid: str = ""
     ble_command_timeout_ms: int = 5000
+    ble_startup_timeout_ms: int = 15000
+    ble_first_data_timeout_ms: int = 3000
+    ble_device_profile: str = "ch579_ads1292"  # esp32_emg / ch579_ads1292
+    ble_imu_enabled: bool = False
+    ch579_ble_name_prefix: str = ""
+    ch579_control_char_uuid: str = "0000ffe1-0000-1000-8000-00805f9b34fb"
+    ch579_data_char_uuid: str = "0000ffe4-0000-1000-8000-00805f9b34fb"
+    # ADS1292 samples are signed 24-bit.  Shift by eight to preserve the full
+    # input range in the CPU1 RPMsg protocol's signed 16-bit raw samples.
+    ch579_emg_shift_bits: int = 8
     sample_rate_hz: int = 1000
-    channel_count: int = 2
+    channel_count: int = 1
     raw_chunk_samples: int = 25
-    strict_real_mode: bool = True
+    window_size: int = 200
+    strict_real_mode: bool = False
     rpmsg_enabled: bool = True
+    local_feature_fallback: bool = True
     rpmsg_ctrl_device: str = "/dev/rpmsg_ctrl0"
     rpmsg_data_device: str = "/dev/rpmsg0"
     rpmsg_endpoint_name: str = "emg_rpmsg"

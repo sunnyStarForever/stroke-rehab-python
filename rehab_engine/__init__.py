@@ -114,6 +114,7 @@ from .scoring import (
 from .recorder import Skeleton3DRecorder, EmgRecorder
 from .emg import (
     BleGattCapture,
+    Ch579EmgImuNotifyParser,
     EmgBleNotifyParser,
     EmgFeatureFrame,
     EmgFeatureProcessor,
@@ -122,6 +123,7 @@ from .emg import (
     EmgBluetoothDevice,
     EmgBluetoothScanResult,
     EmgBluetoothScanner,
+    EmgImuSample,
     EmgManager,
     EmgRawSample,
     EmgRawChunk,
@@ -208,6 +210,7 @@ __all__ = [
     "Skeleton3DRecorder",
     "EmgRecorder",
     "BleGattCapture",
+    "Ch579EmgImuNotifyParser",
     "EmgBleNotifyParser",
     "EmgFeatureFrame",
     "EmgFeatureProcessor",
@@ -216,6 +219,7 @@ __all__ = [
     "EmgBluetoothDevice",
     "EmgBluetoothScanResult",
     "EmgBluetoothScanner",
+    "EmgImuSample",
     "EmgManager",
     "EmgRawSample",
     "EmgRawChunk",
