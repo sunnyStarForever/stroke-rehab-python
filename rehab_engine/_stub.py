@@ -188,6 +188,16 @@ class VoiceConfig:
 
 
 @dataclass
+class EmgDeviceConfig:
+    """One wearable EMG device selected by the user."""
+
+    device_id: str = "emg_1"
+    placement: str = "部位 1"
+    ble_address: str = ""
+    enabled: bool = True
+
+
+@dataclass
 class EmgConfig:
     enabled: bool = True
     capture_backend: str = "bluez"  # serial / bluez
@@ -195,6 +205,10 @@ class EmgConfig:
     serial_baud_rate: int = 115200
     ble_name_prefix: str = "ESP32_EMG"
     ble_address: str = ""
+    # ``ble_address`` remains as a backwards-compatible alias for the first
+    # device.  New configurations use device_count + devices.
+    device_count: int = 1
+    devices: list[EmgDeviceConfig] = field(default_factory=list)
     ble_service_uuid: str = ""
     ble_command_rx_uuid: str = ""
     ble_status_tx_uuid: str = ""
@@ -202,6 +216,15 @@ class EmgConfig:
     ble_command_timeout_ms: int = 5000
     ble_startup_timeout_ms: int = 15000
     ble_first_data_timeout_ms: int = 3000
+    # Resolve a saved MAC through an active scan before constructing
+    # BleakClient.  This avoids depending on BlueZ's device cache after reboot.
+    ble_target_scan_seconds: int = 8
+    # The reference CH579 program waits after connecting before subscribing to
+    # FFE4.  Keep the same default so the peripheral's GATT table can settle.
+    ble_gatt_settle_ms: int = 1000
+    # BlueZ on the target board is unreliable when several GATT connections
+    # negotiate simultaneously. Let each device reach streaming state first.
+    ble_multi_connect_delay_ms: int = 800
     ble_device_profile: str = "ch579_ads1292"  # esp32_emg / ch579_ads1292
     ble_imu_enabled: bool = False
     ch579_ble_name_prefix: str = ""
@@ -210,10 +233,22 @@ class EmgConfig:
     # ADS1292 samples are signed 24-bit.  Shift by eight to preserve the full
     # input range in the CPU1 RPMsg protocol's signed 16-bit raw samples.
     ch579_emg_shift_bits: int = 8
+    # Linux-side stateful conditioning. Raw 24-bit samples are still recorded
+    # unchanged; only the CPU1/local-feature path uses the conditioned signal.
+    signal_filter_enabled: bool = True
+    waveform_show_filtered: bool = True
+    filter_highpass_hz: float = 10.0
+    filter_notch_hz: float = 50.0
+    filter_notch_q: float = 30.0
     sample_rate_hz: int = 1000
     channel_count: int = 1
     raw_chunk_samples: int = 25
     window_size: int = 200
+    # Shared retention window for raw waveform and feature plots.
+    plot_window_seconds: int = 20
+    # Rendering cap after peak-preserving downsampling; retention remains
+    # governed by plot_window_seconds.
+    plot_max_points: int = 1200
     strict_real_mode: bool = False
     rpmsg_enabled: bool = True
     local_feature_fallback: bool = True
@@ -222,8 +257,9 @@ class EmgConfig:
     rpmsg_endpoint_name: str = "emg_rpmsg"
     rpmsg_poll_timeout_ms: int = 5
     rpmsg_config_timeout_ms: int = 1500
-    active_threshold: float = 800.0
-    noise_threshold: float = 15.0
+    # Thresholds operate on the filtered, then shifted, int16-domain signal.
+    active_threshold: float = 600.0
+    noise_threshold: float = 12.0
 
 
 @dataclass

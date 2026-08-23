@@ -97,6 +97,16 @@ class PreviewFrame:
     emg_fatigue_index: List[float] = field(default_factory=list)
     emg_envelope_mean: List[float] = field(default_factory=list)
     emg_state: List[str] = field(default_factory=list)
+    # Recent device-native raw samples for waveform display, grouped by
+    # channel. CH579 therefore remains signed 24-bit in this UI snapshot.
+    emg_waveform: List[List[float]] = field(default_factory=list)
+    emg_channel_labels: List[str] = field(default_factory=list)
+    emg_sample_rates_hz: List[int] = field(default_factory=list)
+    emg_waveform_durations_seconds: List[float] = field(default_factory=list)
+    emg_channel_connected: List[bool] = field(default_factory=list)
+    emg_waveform_filtered: bool = False
+    emg_plot_window_seconds: float = 20.0
+    emg_waveform_duration_seconds: float = 0.0
 
     # Mirror
     mirror: bool = False
@@ -189,6 +199,14 @@ class PreviewComposer:
                emg_fatigue: Optional[List[float]] = None,
                emg_envelope: Optional[List[float]] = None,
                emg_state: Optional[List[str]] = None,
+               emg_waveform: Optional[List[List[float]]] = None,
+               emg_channel_labels: Optional[List[str]] = None,
+               emg_sample_rates_hz: Optional[List[int]] = None,
+               emg_waveform_durations_seconds: Optional[List[float]] = None,
+               emg_channel_connected: Optional[List[bool]] = None,
+               emg_waveform_filtered: bool = False,
+               emg_plot_window_seconds: float = 20.0,
+               emg_waveform_duration_seconds: float = 0.0,
                mirror: bool = False,
                # Real RGB image (numpy array, full mode)
                rgb_image=None,
@@ -267,6 +285,18 @@ class PreviewComposer:
         frame.emg_fatigue_index = emg_fatigue or []
         frame.emg_envelope_mean = emg_envelope or []
         frame.emg_state = emg_state or []
+        frame.emg_waveform = emg_waveform or []
+        frame.emg_channel_labels = emg_channel_labels or []
+        frame.emg_sample_rates_hz = emg_sample_rates_hz or []
+        frame.emg_waveform_durations_seconds = (
+            emg_waveform_durations_seconds or []
+        )
+        frame.emg_channel_connected = emg_channel_connected or []
+        frame.emg_waveform_filtered = bool(emg_waveform_filtered)
+        frame.emg_plot_window_seconds = float(emg_plot_window_seconds or 20.0)
+        frame.emg_waveform_duration_seconds = float(
+            emg_waveform_duration_seconds or 0.0
+        )
 
         frame.mirror = mirror
         frame.rgb_image = rgb_image

@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import QApplication
 from rehab_engine._stub import PipelineConfig
 from rehab_engine.preview import PreviewFrame
 from ui.pages.training_page import TrainingPage, TrainingState
+from ui.widgets.emg_panel import EmgFeatureWaveform
 
 
 APP = QApplication.instance() or QApplication(sys.argv)
@@ -63,6 +64,9 @@ class _FakePipeline:
                    else "ble=off EMG stopped")),
             emg_sample_rate_hz=1000,
             emg_rms=[120.0] if self.is_emg_debug_active else [],
+            emg_waveform=[[-30, -10, 20, 40]] if self.is_emg_debug_active else [],
+            emg_plot_window_seconds=20.0,
+            emg_waveform_duration_seconds=0.004,
         )
 
     def start_recording(self, _root):
@@ -77,18 +81,23 @@ class _FakePipeline:
         if on_complete:
             on_complete(True, "stopped")
 
+    def performance_stats(self):
+        return {"worker_fps": 20.0}
+
 
 class StagedTrainingStateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         config = PipelineConfig()
         config.voice.enabled = False
+        config.emg.ble_address = "AA:BB:CC:DD:EE:FF"
         self.page = TrainingPage(config)
         self.page._preview_timer.stop()
         self.fake = _FakePipeline(str(Path(self.tmp.name) / "session"))
         self.page._pipeline = self.fake
         self.page._capture_preflight_checks = lambda: ([], [])
         self.page._training_preflight_checks = lambda: []
+        self.page._ensure_score_service = mock.Mock(return_value=True)
 
     def tearDown(self):
         self.page._preview_timer.stop()
@@ -116,12 +125,43 @@ class StagedTrainingStateTests(unittest.TestCase):
         self.assertEqual(self.fake.record_calls, 0)
         self.assertFalse(self.page._session_dir)
         self.assertTrue(self.page._btn_start.isEnabled())
+        self.assertGreaterEqual(self.page._ensure_score_service.call_count, 1)
+        self.assertTrue(all(
+            call.kwargs.get("prewarm")
+            for call in self.page._ensure_score_service.call_args_list
+        ))
 
         with mock.patch.object(self.page._course_runner, "start_course", return_value=True):
             self.page._on_start()
         self.assertEqual(self.fake.start_calls, 1)
         self.assertEqual(self.fake.record_calls, 1)
         self.assertEqual(self.page._state, TrainingState.TRAINING)
+
+    def test_running_score_service_is_reused_for_action_switch(self):
+        class RunningBridge:
+            is_running = True
+            is_starting = False
+            requested_action_id = "M7"
+
+            def __init__(self):
+                self.actions = []
+                self.stopped = False
+
+            def set_action(self, action_id, fps):
+                self.actions.append((action_id, fps))
+                return True
+
+            def stop(self):
+                self.stopped = True
+
+        bridge = RunningBridge()
+        self.fake.is_running = True
+        self.page._score_bridge = bridge
+        action = self.page._current_course.actions[0]
+        ok = TrainingPage._ensure_score_service(self.page, action, 18.0)
+        self.assertTrue(ok)
+        self.assertEqual(bridge.actions, [(action.action_id, 18.0)])
+        self.assertFalse(bridge.stopped)
 
     def test_emg_debug_connects_without_starting_camera_pipeline(self):
         self.page._on_toggle_emg_debug()
@@ -133,11 +173,82 @@ class StagedTrainingStateTests(unittest.TestCase):
 
         self.page._refresh_preview()
         self.assertEqual(self.page._emg_panel._status_dot.text(), "已连接")
+        self.assertEqual(
+            self.page._emg_panel._waveform._samples[0], [-30.0, -10.0, 20.0, 40.0])
+        self.assertIn("/20 秒", self.page._emg_panel._waveform_hint.text())
 
         self.page._on_toggle_emg_debug()
         self._wait_for(lambda: self.page._emg_debug_state == "stopped")
         self.assertEqual(self.fake.emg_debug_stop_calls, 1)
         self.assertTrue(self.page._btn_capture.isEnabled())
+
+    def test_feature_plot_prunes_values_older_than_configured_window(self):
+        plot = EmgFeatureWaveform("EMG1")
+        plot.add_values({"rms": 1.0}, timestamp_ns=1_000_000_000,
+                        window_seconds=20)
+        plot.add_values({"rms": 2.0}, timestamp_ns=10_000_000_000,
+                        window_seconds=20)
+        plot.add_values({"rms": 3.0}, timestamp_ns=22_000_000_000,
+                        window_seconds=20)
+        self.assertEqual(
+            [value for _timestamp, value in plot._history["rms"]],
+            [2.0, 3.0],
+        )
+        plot.deleteLater()
+
+    def test_emg_panel_displays_multiple_named_body_parts(self):
+        frame = PreviewFrame(
+            emg_status=(
+                "mode=real profile=ch579_ads1292 features=local-multi "
+                "rpmsg=off ble=connected devices=3/3 3/3 台肌电设备已连接"
+            ),
+            emg_sample_rate_hz=1000,
+            emg_rms=[100.0, 200.0, 300.0],
+            emg_fatigue_index=[0.1, 0.2, 0.3],
+            emg_waveform=[[1, 2], [3, 4], [5, 6]],
+            emg_channel_labels=["左前臂", "右前臂", "左小腿"],
+            emg_channel_connected=[True, True, True],
+            emg_waveform_filtered=True,
+            emg_sample_rates_hz=[401, 194, 380],
+            emg_waveform_durations_seconds=[20.0, 19.8, 20.0],
+            emg_plot_window_seconds=20.0,
+            emg_waveform_duration_seconds=0.002,
+        )
+        self.page._emg_panel.set_frame(frame)
+        self.assertEqual(len(self.page._emg_panel._waveform._samples), 3)
+        self.assertEqual(
+            self.page._emg_panel._waveform._labels,
+            ["左前臂", "右前臂", "左小腿"],
+        )
+        self.assertEqual(
+            [row[0].text() for row in self.page._emg_panel._ch_bars[:3]],
+            ["左前臂", "右前臂", "左小腿"],
+        )
+        self.assertEqual(self.page._emg_panel._status_dot.text(), "已连接")
+        self.assertIn("实时滤波后肌电波形", self.page._emg_panel._waveform_hint.text())
+        self.page.resize(1280, 800)
+        self.page.show()
+        APP.processEvents()
+        self.assertFalse(self.page._emg_panel._waveform.isVisible())
+        self.assertFalse(self.page._emg_panel._waveform_hint.isVisible())
+
+        self.page._emg_panel._open_waveform_dialog()
+        APP.processEvents()
+        dialog = self.page._emg_panel._waveform_dialog
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog._waveform._labels, ["左前臂", "右前臂", "左小腿"])
+        self.assertEqual(dialog._waveform._rates, [401, 194, 380])
+        self.assertEqual(dialog.windowTitle(), "滤波后肌电实时波形")
+        dialog_image = dialog.grab()
+        self.assertFalse(dialog_image.isNull())
+        self.assertEqual(len(dialog._waveform._label_rects), 3)
+        for label_rect, plot_rect in zip(
+            dialog._waveform._label_rects,
+            dialog._waveform._plot_rects,
+        ):
+            self.assertLessEqual(label_rect.right(), plot_rect.left())
+        dialog.close()
+        self.page.hide()
 
     def test_capture_frames_do_not_reach_scoring_or_csv(self):
         self.page._update_state(TrainingState.CAPTURING)

@@ -7,7 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
-from rehab_engine.event_routing import UserNotificationGate, event_category
+from rehab_engine.event_routing import (
+    UserNotificationGate, event_category, is_success_event,
+)
 from rehab_engine.performance import CallbackPerformanceMonitor, PerformanceState
 from rehab_engine.recorder import RecordingFrame, RgbDepthVideoRecorder
 from rehab_engine._stub import PipelineConfig
@@ -88,6 +90,28 @@ class LogRoutingTests(unittest.TestCase):
         gate = UserNotificationGate()
         self.assertTrue(gate.should_notify(
             "ERROR", "code=RECORDING_OPEN_FAILED cannot open video", 0.0))
+
+    def test_routine_warning_stays_in_log_but_severe_warning_notifies(self):
+        gate = UserNotificationGate()
+        self.assertFalse(gate.should_notify(
+            "WARN", "EMG RPMsg disconnected; switched to local feature processing", 0.0))
+        self.assertFalse(gate.should_notify(
+            "WARN", "camera fps is below target", 1.0))
+        self.assertTrue(gate.should_notify(
+            "WARN", "code=DATA_LOSS recording queue overflow", 2.0))
+
+    def test_success_milestones_notify_but_routine_info_stays_in_log(self):
+        gate = UserNotificationGate()
+        self.assertTrue(is_success_event(
+            "INFO", "Pipeline: started | sync=PYTHON_NEAREST"))
+        self.assertTrue(gate.should_notify(
+            "INFO", "Pipeline: started | sync=PYTHON_NEAREST", 0.0))
+        self.assertFalse(gate.should_notify(
+            "INFO", "Projector intrinsics from calibration: fx=500", 1.0))
+        self.assertFalse(gate.should_notify(
+            "INFO", "1/2 台肌电设备已连接", 2.0))
+        self.assertTrue(gate.should_notify(
+            "INFO", "2/2 台肌电设备已连接", 3.0))
 
 
 class AsyncRecorderTests(unittest.TestCase):

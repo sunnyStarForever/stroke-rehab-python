@@ -214,9 +214,26 @@ def run_diagnostics(config=None) -> Diagnostics:
             prefix_field = (
                 "ch579_ble_name_prefix" if profile == "ch579_ads1292" else "ble_name_prefix"
             )
-            capture_ok = bool(
-                str(getattr(emg, "ble_address", "")).strip()
-                or str(getattr(emg, prefix_field, "")).strip()
+            requested = max(1, min(4, int(getattr(emg, "device_count", 1))))
+            raw_devices = list(getattr(emg, "devices", []) or [])
+            addresses = []
+            for index in range(requested):
+                raw = raw_devices[index] if index < len(raw_devices) else None
+                if isinstance(raw, dict):
+                    address = str(raw.get("ble_address", "")).strip()
+                elif raw is not None:
+                    address = str(getattr(raw, "ble_address", "")).strip()
+                else:
+                    address = str(getattr(emg, "ble_address", "")).strip() if index == 0 else ""
+                addresses.append(address)
+            unique_addresses = {address.upper() for address in addresses if address}
+            capture_ok = (
+                bool(addresses)
+                and all(addresses)
+                and len(unique_addresses) == len(addresses)
+            ) or (
+                requested == 1
+                and bool(str(getattr(emg, prefix_field, "")).strip())
             )
         else:
             capture_ok = Path(str(
@@ -229,7 +246,7 @@ def run_diagnostics(config=None) -> Diagnostics:
         diag_state = "OK" if link_ok else ("ERROR" if strict else "WARN")
         diagnostics.add(
             "EMG 真实链路", diag_state,
-            f"backend={backend}, profile={profile}, rpmsg={rpmsg}{fallback_note}",
+            f"backend={backend}, profile={profile}, devices={getattr(emg, 'device_count', 1)}, rpmsg={rpmsg}{fallback_note}",
             "请先在设置页扫描并选择 BLE 设备；如禁用本机回退则还需启动 remoteproc/rpmsg_char"
             if not link_ok else "")
 

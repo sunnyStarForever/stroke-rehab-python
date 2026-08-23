@@ -9,7 +9,7 @@ import threading
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox, QLabel,
 )
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 
 from qfluentwidgets import (
     CardWidget, SimpleCardWidget, ScrollArea,
@@ -19,7 +19,7 @@ from qfluentwidgets import (
     SpinBox,
 )
 
-from rehab_engine._stub import PipelineConfig
+from rehab_engine._stub import EmgDeviceConfig, PipelineConfig
 from rehab_engine.config_loader import save_pipeline_config
 from rehab_engine.course import CourseRepository
 from rehab_engine.diagnostics import run_diagnostics
@@ -238,6 +238,7 @@ class SettingsPage(ScrollArea):
         self._emg_serial = LineEdit()
         self._emg_serial.setText("/dev/rfcomm0")
         emg_row1.addWidget(self._emg_enabled)
+        emg_row1.addWidget(BodyLabel("启用肌电"))
         emg_row1.addWidget(BodyLabel("后端"))
         emg_row1.addWidget(self._emg_backend)
         emg_row1.addWidget(BodyLabel("串口"))
@@ -254,6 +255,10 @@ class SettingsPage(ScrollArea):
         self._emg_shift_bits.setRange(0, 23)
         self._emg_shift_bits.setSuffix(" bit")
         self._emg_shift_bits.setToolTip("CH579 原始 24 位 EMG1 发送到 CPU1 前的算术右移位数")
+        self._emg_plot_window = SpinBox()
+        self._emg_plot_window.setRange(1, 120)
+        self._emg_plot_window.setSuffix(" 秒")
+        self._emg_plot_window.setToolTip("原始肌电波形和特征曲线只保留最近这段时间")
         self._emg_keep_imu = SwitchButton()
         self._emg_keep_imu.setText("记录六轴 IMU")
         emg_profile_row.addWidget(BodyLabel("设备协议"))
@@ -262,23 +267,88 @@ class SettingsPage(ScrollArea):
         emg_profile_row.addWidget(self._emg_sample_rate)
         emg_profile_row.addWidget(BodyLabel("缩放"))
         emg_profile_row.addWidget(self._emg_shift_bits)
+        emg_profile_row.addWidget(BodyLabel("记录 IMU"))
         emg_profile_row.addWidget(self._emg_keep_imu)
         emg_layout.addLayout(emg_profile_row)
+        emg_plot_row = QHBoxLayout()
+        emg_plot_row.addWidget(BodyLabel("肌电绘图时间窗口"))
+        emg_plot_row.addWidget(self._emg_plot_window)
+        emg_plot_row.addWidget(CaptionLabel(
+            "原始波形和特征曲线仅显示该时间范围内的数据；默认 20 秒。"))
+        emg_plot_row.addStretch()
+        emg_layout.addLayout(emg_plot_row)
+        emg_filter_row = QHBoxLayout()
+        self._emg_waveform_mode = ComboBox()
+        self._emg_waveform_mode.addItems(["滤波后波形", "原始波形"])
+        self._emg_waveform_mode.setToolTip("只改变界面绘图；原始 CSV 始终不滤波")
+        self._emg_noise_threshold = SpinBox()
+        self._emg_noise_threshold.setRange(0, 32767)
+        self._emg_noise_threshold.setToolTip("滤波并缩放后的 RMS 低于此值时判为静息")
+        self._emg_active_threshold = SpinBox()
+        self._emg_active_threshold.setRange(1, 32767)
+        self._emg_active_threshold.setToolTip("滤波并缩放后的 RMS 达到此值时判为明显激活")
+        emg_filter_row.addWidget(BodyLabel("波形显示"))
+        emg_filter_row.addWidget(self._emg_waveform_mode)
+        emg_filter_row.addWidget(BodyLabel("静息噪声阈值"))
+        emg_filter_row.addWidget(self._emg_noise_threshold)
+        emg_filter_row.addWidget(BodyLabel("激活阈值"))
+        emg_filter_row.addWidget(self._emg_active_threshold)
+        emg_filter_row.addStretch()
+        emg_layout.addLayout(emg_filter_row)
+        filter_hint = CaptionLabel(
+            "滤波仅作用于特征计算和可选波形显示；emg_raw.csv 始终保留设备原始 24 位数据。"
+            "默认采用 10 Hz 高通和 50 Hz 陷波。"
+        )
+        filter_hint.setWordWrap(True)
+        filter_hint.setStyleSheet(f"color:{COLORS['muted']};")
+        emg_layout.addWidget(filter_hint)
         imu_hint = CaptionLabel(
             "CH579 固件仍会发送完整 26 字节帧；此选项只控制上位机是否把六轴 IMU 写入 emg_raw.csv。"
         )
         imu_hint.setWordWrap(True)
         emg_layout.addWidget(imu_hint)
 
-        emg_ble_row = QHBoxLayout()
-        self._emg_ble_device = EditableComboBox()
-        self._emg_ble_device.setPlaceholderText("BLE 名称或 MAC 地址")
+        emg_device_control = QHBoxLayout()
+        self._emg_device_count = SpinBox()
+        self._emg_device_count.setRange(1, 4)
+        self._emg_device_count.setSuffix(" 台")
         self._btn_scan_ble = PushButton("扫描 BLE")
         self._btn_scan_ble.clicked.connect(self._scan_ble)
-        emg_ble_row.addWidget(BodyLabel("BLE 设备"))
-        emg_ble_row.addWidget(self._emg_ble_device, 1)
-        emg_ble_row.addWidget(self._btn_scan_ble)
-        emg_layout.addLayout(emg_ble_row)
+        emg_device_control.addWidget(BodyLabel("需要连接的肌电设备数量"))
+        emg_device_control.addWidget(self._emg_device_count)
+        emg_device_control.addStretch()
+        emg_device_control.addWidget(self._btn_scan_ble)
+        emg_layout.addLayout(emg_device_control)
+
+        device_hint = CaptionLabel(
+            "每台设备提供一个 EMG1 通道。请为每台设备选择不同的蓝牙地址，并填写佩戴部位；波形将按部位名称显示。"
+        )
+        device_hint.setWordWrap(True)
+        device_hint.setStyleSheet(f"color:{COLORS['muted']};")
+        emg_layout.addWidget(device_hint)
+
+        self._emg_devices_widget = QWidget()
+        self._emg_devices_layout = QVBoxLayout(self._emg_devices_widget)
+        self._emg_devices_layout.setContentsMargins(0, 0, 0, 0)
+        self._emg_devices_layout.setSpacing(8)
+        self._emg_device_rows = []
+        for index in range(4):
+            row_widget = QWidget()
+            row = QHBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            placement = LineEdit()
+            placement.setPlaceholderText(f"佩戴部位，例如：左前臂")
+            device = EditableComboBox()
+            device.setPlaceholderText("扫描后选择 BLE 设备或填写 MAC 地址")
+            row.addWidget(BodyLabel(f"设备 {index + 1}"))
+            row.addWidget(placement, 1)
+            row.addWidget(device, 2)
+            self._emg_devices_layout.addWidget(row_widget)
+            self._emg_device_rows.append((row_widget, placement, device))
+        # Compatibility alias used by existing integrations and UI tests.
+        self._emg_ble_device = self._emg_device_rows[0][2]
+        self._emg_device_count.valueChanged.connect(self._update_emg_device_rows)
+        emg_layout.addWidget(self._emg_devices_widget)
 
         self._advanced_toggle = SwitchButton("显示高级链路参数")
         self._advanced_toggle.setChecked(False)
@@ -353,8 +423,37 @@ class SettingsPage(ScrollArea):
         self._emg_keep_imu.setChecked(bool(getattr(c.emg, "ble_imu_enabled", False)))
         self._emg_sample_rate.setValue(int(getattr(c.emg, "sample_rate_hz", 1000)))
         self._emg_shift_bits.setValue(int(getattr(c.emg, "ch579_emg_shift_bits", 8)))
+        self._emg_plot_window.setValue(int(getattr(c.emg, "plot_window_seconds", 20)))
+        self._emg_waveform_mode.setCurrentIndex(
+            0 if bool(getattr(c.emg, "waveform_show_filtered", True)) else 1
+        )
+        self._emg_noise_threshold.setValue(
+            int(round(float(getattr(c.emg, "noise_threshold", 12.0))))
+        )
+        self._emg_active_threshold.setValue(
+            int(round(float(getattr(c.emg, "active_threshold", 600.0))))
+        )
         self._emg_serial.setText(c.emg.serial_device)
-        self._emg_ble_device.setCurrentText(c.emg.ble_address)
+        configured_devices = list(getattr(c.emg, "devices", []) or [])
+        device_count = max(
+            1,
+            min(4, int(getattr(c.emg, "device_count", len(configured_devices) or 1))),
+        )
+        self._emg_device_count.setValue(device_count)
+        for index, (_widget, placement, device) in enumerate(self._emg_device_rows):
+            raw = configured_devices[index] if index < len(configured_devices) else None
+            if isinstance(raw, dict):
+                placement_text = str(raw.get("placement", f"部位 {index + 1}"))
+                address = str(raw.get("ble_address", ""))
+            elif raw is not None:
+                placement_text = str(getattr(raw, "placement", f"部位 {index + 1}"))
+                address = str(getattr(raw, "ble_address", ""))
+            else:
+                placement_text = f"部位 {index + 1}"
+                address = c.emg.ble_address if index == 0 else ""
+            placement.setText(placement_text)
+            self._set_combo_text(device, address)
+        self._update_emg_device_rows(device_count)
         self._emg_rpmsg_ctrl.setText(c.emg.rpmsg_ctrl_device)
         self._emg_rpmsg_data.setText(c.emg.rpmsg_data_device)
         self._emg_endpoint.setText(c.emg.rpmsg_endpoint_name)
@@ -376,8 +475,74 @@ class SettingsPage(ScrollArea):
             self._course_combo.setCurrentIndex(
                 self._course_ids.index(c.selected_course_id))
 
+    def _update_emg_device_rows(self, value=None):
+        count = max(1, min(4, int(value or self._emg_device_count.value())))
+        for index, (widget, _placement, _device) in enumerate(self._emg_device_rows):
+            widget.setVisible(index < count)
+
+    def _device_address(self, combo) -> str:
+        selected = combo.currentText().strip()
+        return str(self._ble_devices.get(selected, selected)).strip()
+
+    @staticmethod
+    def _set_combo_text(combo, value: str) -> None:
+        """Restore editable combo text even before scan items are populated."""
+        value = str(value or "")
+        combo.setCurrentText(value)
+        if combo.currentText().strip() == value.strip():
+            return
+        line_edit_factory = getattr(combo, "lineEdit", None)
+        line_edit = line_edit_factory() if callable(line_edit_factory) else None
+        if line_edit is not None:
+            line_edit.setText(value)
+        elif hasattr(combo, "setText"):
+            combo.setText(value)
+
+    def _configured_emg_devices(self):
+        count = max(1, min(4, int(self._emg_device_count.value())))
+        devices = []
+        for index, (_widget, placement, combo) in enumerate(
+            self._emg_device_rows[:count]
+        ):
+            devices.append(EmgDeviceConfig(
+                device_id=f"emg_{index + 1}",
+                placement=placement.text().strip() or f"部位 {index + 1}",
+                ble_address=self._device_address(combo),
+                enabled=True,
+            ))
+        return devices
+
+    @staticmethod
+    def _validate_emg_devices(devices):
+        missing = [device.placement for device in devices if not device.ble_address]
+        if missing:
+            return f"以下部位尚未选择蓝牙设备：{'、'.join(missing)}"
+        addresses = [device.ble_address.upper() for device in devices]
+        if len(addresses) != len(set(addresses)):
+            return "不同部位不能选择同一个蓝牙设备，请重新选择。"
+        return ""
+
     def _apply(self):
         c = self._config
+
+        emg_devices = self._configured_emg_devices()
+        if self._emg_active_threshold.value() < self._emg_noise_threshold.value():
+            InfoBar.warning(
+                "肌电阈值无效",
+                "激活阈值必须大于或等于静息噪声阈值。",
+                duration=6000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self,
+            )
+            return
+        if self._emg_enabled.isChecked() and self._emg_backend.currentText() == "bluez":
+            error = self._validate_emg_devices(emg_devices)
+            if error:
+                InfoBar.warning(
+                    "肌电设备配置不完整", error, duration=6000,
+                    position=InfoBarPosition.TOP_RIGHT, parent=self,
+                )
+                return
 
         c.device.rgb_device_path = self._rgb_device.currentText()
         c.device.rgb_pixel_format = self._rgb_format.currentText()
@@ -403,11 +568,16 @@ class SettingsPage(ScrollArea):
         c.emg.ble_imu_enabled = self._emg_keep_imu.isChecked()
         c.emg.sample_rate_hz = self._emg_sample_rate.value()
         c.emg.ch579_emg_shift_bits = self._emg_shift_bits.value()
+        c.emg.plot_window_seconds = self._emg_plot_window.value()
+        c.emg.waveform_show_filtered = self._emg_waveform_mode.currentIndex() == 0
+        c.emg.noise_threshold = float(self._emg_noise_threshold.value())
+        c.emg.active_threshold = float(self._emg_active_threshold.value())
         if c.emg.capture_backend == "bluez" and c.emg.ble_device_profile == "ch579_ads1292":
             c.emg.channel_count = 1
         c.emg.serial_device = self._emg_serial.text().strip()
-        selected_ble = self._emg_ble_device.currentText().strip()
-        c.emg.ble_address = self._ble_devices.get(selected_ble, selected_ble)
+        c.emg.device_count = len(emg_devices)
+        c.emg.devices = emg_devices
+        c.emg.ble_address = emg_devices[0].ble_address
         c.emg.rpmsg_ctrl_device = self._emg_rpmsg_ctrl.text().strip()
         c.emg.rpmsg_data_device = self._emg_rpmsg_data.text().strip()
         c.emg.rpmsg_endpoint_name = self._emg_endpoint.text().strip()
@@ -440,8 +610,13 @@ class SettingsPage(ScrollArea):
         if hasattr(parent, "refresh_diagnostics"):
             parent.refresh_diagnostics()
 
-        InfoBar.success("设置已保存", f"配置已写入 {config_path.name}，下次训练生效。",
-                        position=InfoBarPosition.BOTTOM_RIGHT, parent=self)
+        self._btn_apply.setText("已保存")
+        self._btn_apply.setToolTip(f"配置已写入 {config_path.name}，下次训练生效。")
+        InfoBar.success(
+            "设置保存成功", f"配置已写入 {config_path.name}，下次启动采集时生效。",
+            duration=3500, position=InfoBarPosition.BOTTOM_RIGHT, parent=self,
+        )
+        QTimer.singleShot(1800, lambda: self._btn_apply.setText("应用设置"))
 
     def _scan_ble(self):
         self._btn_scan_ble.setEnabled(False)
@@ -461,25 +636,37 @@ class SettingsPage(ScrollArea):
                 position=InfoBarPosition.TOP_RIGHT, parent=self,
             )
             return
-        current = self._emg_ble_device.currentText().strip()
+        current_values = [
+            combo.currentText().strip()
+            for _widget, _placement, combo in self._emg_device_rows
+        ]
         self._ble_devices = {}
-        self._emg_ble_device.clear()
+        for _widget, _placement, combo in self._emg_device_rows:
+            combo.clear()
+        labels = []
         for device in result.devices:
             label = f"{device.name or 'Unknown'} [{device.address}] ({device.rssi} dBm)"
             self._ble_devices[label] = device.address
-            self._emg_ble_device.addItem(label)
-        if current:
-            self._emg_ble_device.setCurrentText(current)
+            labels.append(label)
+        for index, (_widget, _placement, combo) in enumerate(self._emg_device_rows):
+            combo.addItems(labels)
+            current = current_values[index]
+            if current:
+                self._set_combo_text(combo, current)
+            elif index < len(labels) and index < self._emg_device_count.value():
+                # Empty slots get distinct devices in signal-strength/name order;
+                # the user can still change any assignment before applying.
+                self._set_combo_text(combo, labels[index])
         if result.devices:
+            self._btn_scan_ble.setToolTip(f"扫描完成：发现 {len(result.devices)} 个设备")
             InfoBar.success(
-                "BLE 扫描完成", f"发现 {len(result.devices)} 个设备",
-                position=InfoBarPosition.TOP_RIGHT, parent=self,
+                "BLE 扫描完成", f"发现 {len(result.devices)} 个可选设备。",
+                duration=3500, position=InfoBarPosition.BOTTOM_RIGHT, parent=self,
             )
         else:
-            InfoBar.warning(
-                "BLE 扫描完成", "未发现设备，请检查蓝牙适配器和设备广播状态",
-                position=InfoBarPosition.TOP_RIGHT, parent=self,
-            )
+            self._btn_scan_ble.setText("未发现设备")
+            self._btn_scan_ble.setToolTip("请检查蓝牙适配器和设备广播状态")
+            QTimer.singleShot(2500, lambda: self._btn_scan_ble.setText("扫描 BLE"))
 
     def _form_config_snapshot(self):
         c = copy.deepcopy(self._config)
@@ -505,11 +692,14 @@ class SettingsPage(ScrollArea):
         c.emg.ble_imu_enabled = self._emg_keep_imu.isChecked()
         c.emg.sample_rate_hz = self._emg_sample_rate.value()
         c.emg.ch579_emg_shift_bits = self._emg_shift_bits.value()
+        c.emg.plot_window_seconds = self._emg_plot_window.value()
         if c.emg.capture_backend == "bluez" and c.emg.ble_device_profile == "ch579_ads1292":
             c.emg.channel_count = 1
         c.emg.serial_device = self._emg_serial.text().strip()
-        selected_ble = self._emg_ble_device.currentText().strip()
-        c.emg.ble_address = self._ble_devices.get(selected_ble, selected_ble)
+        devices = self._configured_emg_devices()
+        c.emg.device_count = len(devices)
+        c.emg.devices = devices
+        c.emg.ble_address = devices[0].ble_address
         c.ui_theme = "dark" if self._theme_combo.currentText() == "深色" else "light"
         c.report_render_mode = _REPORT_RENDER_LABELS.get(
             self._report_render_combo.currentText(), "webengine")
@@ -526,11 +716,13 @@ class SettingsPage(ScrollArea):
                           position=InfoBarPosition.TOP_RIGHT, parent=self)
         elif warnings:
             detail = "；".join(item.name for item in warnings[:4])
-            InfoBar.warning("设备可用但存在警告", detail, duration=5000,
-                            position=InfoBarPosition.TOP_RIGHT, parent=self)
+            self._btn_test.setText("检查完成（有提示）")
+            self._btn_test.setToolTip(detail)
         else:
-            InfoBar.success("设备检查通过", "相机、引擎与保存路径状态正常。",
-                            position=InfoBarPosition.TOP_RIGHT, parent=self)
+            self._btn_test.setText("检查通过")
+            self._btn_test.setToolTip("相机、引擎与保存路径状态正常。")
+        if not errors:
+            QTimer.singleShot(2500, lambda: self._btn_test.setText("测试设备"))
 
     def _test_devices(self):
         """Run the same diagnostics used at startup and summarize the result."""
@@ -542,22 +734,3 @@ class SettingsPage(ScrollArea):
             self.diagnostics_finished.emit(run_diagnostics(snapshot))
 
         threading.Thread(target=worker, name="settings-device-test", daemon=True).start()
-        return
-
-        try:
-            diagnostics = run_diagnostics(self._config)
-            errors = diagnostics.errors()
-            warnings = diagnostics.warnings()
-            if errors:
-                detail = "；".join(item.name for item in errors[:4])
-                InfoBar.error("设备检查未通过", detail, duration=6000,
-                              position=InfoBarPosition.TOP_RIGHT, parent=self)
-            elif warnings:
-                detail = "；".join(item.name for item in warnings[:4])
-                InfoBar.warning("设备可用但存在警告", detail, duration=5000,
-                                position=InfoBarPosition.TOP_RIGHT, parent=self)
-            else:
-                InfoBar.success("设备检查通过", "相机、引擎与保存路径状态正常。",
-                                position=InfoBarPosition.TOP_RIGHT, parent=self)
-        finally:
-            self._btn_test.setEnabled(True)

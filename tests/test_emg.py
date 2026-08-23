@@ -2,6 +2,7 @@ import struct
 import sys
 import csv
 import json
+import math
 import tempfile
 import time
 import unittest
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
-from rehab_engine import EmgConfig
+from rehab_engine import EmgConfig, EmgDeviceConfig
 from rehab_engine.emg import (
     BleGattCapture,
     Ch579EmgImuNotifyParser,
@@ -22,6 +23,7 @@ from rehab_engine.emg import (
     EmgBluetoothDevice,
     EmgBluetoothScanResult,
     EmgManager,
+    MultiEmgManager,
     EmgImuSample,
     EmgMuscleState,
     EmgRawSample,
@@ -29,6 +31,8 @@ from rehab_engine.emg import (
     EmgRpmsgClient,
     EmgRpmsgProtocol,
     SerialEmgCapture,
+    EmgRuntimeStatus,
+    EmgSignalFilter,
 )
 from rehab_engine.recorder import EmgRecorder
 
@@ -110,10 +114,69 @@ class Ch579EmgImuNotifyParserTests(unittest.TestCase):
         self.assertEqual(samples[0].channels, (32767,))
         self.assertIsNone(samples[0].imu)
 
+    def test_matches_reference_parser_at_signed_int24_limits(self):
+        parser = Ch579EmgImuNotifyParser()
+        stream = _ch579_frame(-8388608, 123) + _ch579_frame(8388607, -456)
+        # Exercise splits inside the AA AA header, IMU block and EMG1 value.
+        samples = []
+        offset = 0
+        for size in (1, 8, 7, 13, len(stream)):
+            chunk = stream[offset:offset + size]
+            offset += len(chunk)
+            samples.extend(parser.feed(chunk, 2_000_000_000, 1000, include_imu=True))
+        self.assertEqual([sample.channels[0] for sample in samples], [-8388608, 8388607])
+        self.assertEqual(samples[0].imu.gyro, (1, -2, 3))
+        self.assertEqual(samples[1].imu.accel, (-4, 5, -6))
+        self.assertEqual(parser.discarded_bytes, 0)
+
+    def test_timestamps_stay_monotonic_when_estimated_rate_changes(self):
+        parser = Ch579EmgImuNotifyParser()
+        first = parser.feed(
+            _ch579_frame(1) + _ch579_frame(2),
+            1_000_000_000,
+            1000,
+        )
+        second = parser.feed(
+            _ch579_frame(3) + _ch579_frame(4),
+            1_001_000_000,
+            400,
+        )
+        timestamps = [sample.host_ts_ns for sample in first + second]
+        self.assertTrue(all(b > a for a, b in zip(timestamps, timestamps[1:])))
+        self.assertEqual(timestamps[-1], 1_001_000_000)
+
+
+class EmgSignalFilterTests(unittest.TestCase):
+    def test_constant_electrode_offset_is_removed_without_startup_impulse(self):
+        signal_filter = EmgSignalFilter(10.0, 50.0, 30.0)
+        values = [signal_filter.process(250_000, 400) for _ in range(800)]
+        self.assertEqual(values[0], 0.0)
+        self.assertLess(max(abs(value) for value in values[-100:]), 1.0)
+
+    def test_50hz_notch_attenuates_mains_component(self):
+        signal_filter = EmgSignalFilter(10.0, 50.0, 30.0)
+        source = [
+            10_000.0 * math.sin(2.0 * math.pi * 50.0 * index / 400.0)
+            for index in range(2400)
+        ]
+        filtered = [
+            signal_filter.process(round(value), 400) for value in source
+        ]
+        source_rms = math.sqrt(sum(value * value for value in source[-400:]) / 400)
+        filtered_rms = math.sqrt(
+            sum(value * value for value in filtered[-400:]) / 400
+        )
+        self.assertLess(filtered_rms, source_rms * 0.2)
+
 
 class EmgRpmsgProtocolTests(unittest.TestCase):
     def test_config_and_raw_chunk_match_cpu1_v1_contract(self):
-        config = EmgConfig(raw_chunk_samples=25, channel_count=2)
+        config = EmgConfig(
+            raw_chunk_samples=25,
+            channel_count=2,
+            active_threshold=800.0,
+            noise_threshold=15.0,
+        )
         config_packet = EmgRpmsgProtocol.pack_config(config)
         self.assertEqual(EmgRpmsgProtocol.HEADER.size, 32)
         self.assertEqual(len(config_packet), 48)
@@ -298,12 +361,27 @@ class EmgRpmsgClientHandshakeTests(unittest.TestCase):
 @dataclass
 class _Device:
     name: str = "ESP32_EMG_TEST"
+    address: str = "AA:BB:CC:DD:EE:FF"
 
 
 class _Scanner:
     @staticmethod
     async def discover(timeout=4.0):
         return [_Device()]
+
+    @staticmethod
+    async def find_device_by_address(address, timeout=4.0):
+        device = _Device()
+        return device if device.address.upper() == str(address).upper() else None
+
+
+class _MissingScanner:
+    calls = []
+
+    @classmethod
+    async def find_device_by_address(cls, address, timeout=4.0):
+        cls.calls.append((address, timeout))
+        return None
 
 
 class _Client:
@@ -418,6 +496,7 @@ class BleGattCaptureTests(unittest.TestCase):
             ble_device_profile="ch579_ads1292",
             ble_address="AA:BB:CC:DD:EE:FF",
             ble_imu_enabled=True,
+            ble_gatt_settle_ms=0,
             ch579_emg_shift_bits=8,
         )
         _Ch579Client.config = config
@@ -439,6 +518,7 @@ class BleGattCaptureTests(unittest.TestCase):
             ble_address="AA:BB:CC:DD:EE:FF",
             ble_command_timeout_ms=1000,
             ble_startup_timeout_ms=2000,
+            ble_gatt_settle_ms=0,
         )
         _FailingCh579Client.config = config
         statuses = []
@@ -451,12 +531,29 @@ class BleGattCaptureTests(unittest.TestCase):
             ble_address="AA:BB:CC:DD:EE:FF",
             ble_first_data_timeout_ms=100,
             ble_startup_timeout_ms=2000,
+            ble_gatt_settle_ms=0,
         )
         _SilentCh579Client.config = config
         statuses = []
         capture = BleGattCapture(config, _Scanner, _SilentCh579Client)
         self.assertFalse(capture.start(lambda _sample: None, statuses.append))
         self.assertTrue(any("no valid data frame" in item for item in statuses))
+
+    def test_saved_address_is_actively_scanned_and_missing_device_is_reported(self):
+        _MissingScanner.calls.clear()
+        _Ch579Client.instances.clear()
+        config = EmgConfig(
+            ble_address="AA:BB:CC:DD:EE:01",
+            ble_target_scan_seconds=1,
+            ble_startup_timeout_ms=2000,
+            ble_gatt_settle_ms=0,
+        )
+        statuses = []
+        capture = BleGattCapture(config, _MissingScanner, _Ch579Client)
+        self.assertFalse(capture.start(lambda _sample: None, statuses.append))
+        self.assertEqual(_MissingScanner.calls, [("AA:BB:CC:DD:EE:01", 1.0)])
+        self.assertTrue(any("was not advertising" in item for item in statuses))
+        self.assertEqual(_Ch579Client.instances, [])
 
 
 class EmgManagerTests(unittest.TestCase):
@@ -468,6 +565,12 @@ class EmgManagerTests(unittest.TestCase):
         self.assertEqual(config.channel_count, 1)
         self.assertTrue(config.local_feature_fallback)
         self.assertFalse(config.strict_real_mode)
+        self.assertEqual(config.plot_window_seconds, 20)
+        self.assertEqual(config.plot_max_points, 1200)
+        self.assertTrue(config.signal_filter_enabled)
+        self.assertTrue(config.waveform_show_filtered)
+        self.assertEqual(config.noise_threshold, 12.0)
+        self.assertEqual(config.active_threshold, 600.0)
 
     def test_disabled_mode_does_not_start_capture_or_publish_features(self):
         manager = EmgManager(EmgConfig(enabled=False))
@@ -618,6 +721,28 @@ class _FailingSendRpmsg(_Rpmsg):
 
 
 class EmgRealPipelineTests(unittest.TestCase):
+    def test_waveform_retains_only_configured_seconds_and_downsamples_peaks(self):
+        config = EmgConfig(
+            channel_count=1,
+            sample_rate_hz=10,
+            raw_chunk_samples=1000,
+            plot_window_seconds=20,
+            plot_max_points=200,
+            signal_filter_enabled=False,
+            waveform_show_filtered=False,
+        )
+        manager = EmgManager(config, rpmsg_client=_UnavailableRpmsg())
+        for index in range(250):
+            manager._handle_raw_sample(
+                EmgRawSample(index * 100_000_000, index, 0, (index,))
+            )
+        waveform, duration = manager.waveform_snapshot()
+        self.assertEqual(len(waveform), 1)
+        self.assertLessEqual(len(waveform[0]), 200)
+        self.assertEqual(min(waveform[0]), 49)
+        self.assertEqual(max(waveform[0]), 249)
+        self.assertEqual(duration, 20.0)
+
     def test_repeated_start_does_not_open_a_second_ble_connection(self):
         _Ch579Client.instances.clear()
         config = EmgConfig(
@@ -687,6 +812,8 @@ class EmgRealPipelineTests(unittest.TestCase):
             channel_count=1,
             raw_chunk_samples=1,
             ch579_emg_shift_bits=8,
+            signal_filter_enabled=False,
+            waveform_show_filtered=False,
         )
         rpmsg = _Rpmsg()
         rpmsg.is_connected = True
@@ -696,7 +823,33 @@ class EmgRealPipelineTests(unittest.TestCase):
         )
         self.assertEqual(len(rpmsg.chunks), 1)
         self.assertEqual(rpmsg.chunks[0].channel_count, 1)
+        # CPU1 链使用右移后的 int16
         self.assertEqual(rpmsg.chunks[0].interleaved_samples, (0x1234,))
+        # CPU0 波形保留原始位深（24 位有符号），不缩放
+        self.assertEqual(manager.recent_waveform(), ((0x123400,),))
+
+    def test_filtered_processing_and_waveform_keep_raw_view_available(self):
+        config = EmgConfig(
+            enabled=True,
+            capture_backend="bluez",
+            ble_device_profile="ch579_ads1292",
+            channel_count=1,
+            raw_chunk_samples=1,
+            ch579_emg_shift_bits=8,
+            signal_filter_enabled=True,
+            waveform_show_filtered=True,
+        )
+        rpmsg = _Rpmsg()
+        rpmsg.is_connected = True
+        manager = EmgManager(config, rpmsg_client=rpmsg)
+        manager._handle_raw_sample(EmgRawSample(1_000_000_000, 1, 0, (250_000,)))
+        manager._handle_raw_sample(EmgRawSample(1_002_500_000, 2, 0, (250_000,)))
+        self.assertEqual([chunk.interleaved_samples for chunk in rpmsg.chunks], [(0,), (0,)])
+        self.assertTrue(manager.waveform_is_filtered())
+        self.assertEqual(manager.recent_waveform(), ((0, 0),))
+        config.waveform_show_filtered = False
+        self.assertFalse(manager.waveform_is_filtered())
+        self.assertEqual(manager.recent_waveform(), ((250_000, 250_000),))
 
     def test_ble_samples_are_chunked_then_cpu1_features_are_published(self):
         config = EmgConfig(
@@ -807,6 +960,185 @@ class EmgFeatureAndFusionTests(unittest.TestCase):
         self.assertEqual(status.raw_samples, 25)
         self.assertEqual(status.feature_frames, 1)
         self.assertEqual(status.link_state, "real-ok")
+
+
+class MultiEmgManagerTests(unittest.TestCase):
+    class Child:
+        def __init__(self, config):
+            self.config = config
+            self.status_callback = None
+            self.feature_callback = None
+            self.status = EmgRuntimeStatus(
+                enabled=True,
+                mode="real",
+                capture_backend="bluez",
+                device_profile="ch579_ads1292",
+                feature_backend="local",
+                message="ready",
+            )
+            suffix = int(str(config.ble_address).split(":")[-1], 16)
+            self.value = suffix
+
+        def set_on_status(self, callback):
+            self.status_callback = callback
+
+        def set_on_feature(self, callback):
+            self.feature_callback = callback
+
+        def start(self):
+            self.status.running = True
+            self.status.ble_connected = True
+            self.status.link_state = "real-ok"
+            self.status.estimated_sample_rate_hz = 1000.0 + self.value
+            self.status.message = "streaming started"
+            if self.status_callback:
+                self.status_callback(self.status)
+            return True
+
+        def stop(self):
+            self.status.running = False
+            self.status.ble_connected = False
+
+        def runtime_status(self):
+            return self.status
+
+        def latest_feature(self):
+            return EmgFeatureFrame(
+                1_000_000_000 + self.value,
+                self.value,
+                1000 + self.value,
+                (EmgChannelFeature(
+                    0, rms=float(self.value),
+                    state=EmgMuscleState.SMOOTH_FLEX,
+                ),),
+            )
+
+        def nearest_feature(self, *_args):
+            return self.latest_feature()
+
+        def waveform_snapshot(self, _max_samples=None):
+            return ((self.value, self.value + 1),), 0.002
+
+        def start_recording(self, _directory):
+            self.status.recording = True
+            return True
+
+        def stop_recording(self):
+            self.status.recording = False
+
+        def summary_for_interval(self, _start, _end):
+            return SimpleNamespace(
+                frame_count=1,
+                channel_observations=1,
+                active_ratio=1.0,
+                fatigue_ratio=0.0,
+                tremor_ratio=0.0,
+                avg_rms=float(self.value),
+                max_rms=float(self.value),
+                avg_fatigue_index=0.0,
+                dominant_state=EmgMuscleState.SMOOTH_FLEX,
+            )
+
+    def test_two_devices_are_aggregated_as_named_body_part_channels(self):
+        config = EmgConfig(
+            enabled=True,
+            capture_backend="bluez",
+            ble_device_profile="ch579_ads1292",
+            device_count=2,
+            ble_multi_connect_delay_ms=0,
+            devices=[
+                EmgDeviceConfig("emg_1", "左前臂", "AA:BB:CC:DD:01"),
+                EmgDeviceConfig("emg_2", "右小腿", "AA:BB:CC:DD:02"),
+            ],
+        )
+        manager = MultiEmgManager(config, manager_factory=self.Child)
+        self.assertTrue(manager.start())
+        status = manager.runtime_status()
+        self.assertEqual(status.configured_devices, 2)
+        self.assertEqual(status.connected_devices, 2)
+        self.assertTrue(status.ble_connected)
+        self.assertEqual(status.feature_backend, "local-multi")
+        waveform, duration = manager.waveform_snapshot()
+        self.assertEqual(waveform, ((1, 2), (2, 3)))
+        self.assertEqual(duration, 0.002)
+        labels, rates, durations, connected = manager.waveform_metadata()
+        self.assertEqual(labels, ("左前臂", "右小腿"))
+        self.assertEqual(rates, (1001, 1002))
+        self.assertEqual(durations, (0.002, 0.002))
+        self.assertEqual(connected, (True, True))
+        feature = manager.latest_feature()
+        self.assertEqual([item.channel for item in feature.channels], [0, 1])
+        self.assertEqual([item.rms for item in feature.channels], [1.0, 2.0])
+        manager.stop()
+
+    def test_duplicate_addresses_are_rejected_before_connecting(self):
+        config = EmgConfig(
+            enabled=True,
+            capture_backend="bluez",
+            device_count=2,
+            ble_multi_connect_delay_ms=0,
+            devices=[
+                EmgDeviceConfig("emg_1", "左臂", "AA:BB:CC:DD:01"),
+                EmgDeviceConfig("emg_2", "右臂", "AA:BB:CC:DD:01"),
+            ],
+        )
+        manager = MultiEmgManager(config, manager_factory=self.Child)
+        self.assertFalse(manager.start())
+        self.assertEqual(manager.runtime_status().connected_devices, 0)
+
+
+class EmgSampleRateEstimationTests(unittest.TestCase):
+    def test_count_samples_estimates_rate_after_one_second_window(self):
+        now = [1_000_000_000]
+        clock = lambda: now[0]
+        capture = BleGattCapture(EmgConfig(enabled=True), clock_ns=clock)
+        # 前 1 秒窗口未满，估算值仍为 0
+        capture._count_samples(25)
+        self.assertEqual(capture.estimated_sample_rate_hz, 0.0)
+        # 推进到恰好 1 秒：25 样本 / 1 秒 = 25 Hz
+        now[0] += 1_000_000_000
+        capture._count_samples(0)  # decoded<=0 不触发累计
+        self.assertEqual(capture.estimated_sample_rate_hz, 0.0)
+        now[0] += 1
+        capture._count_samples(0)
+        self.assertEqual(capture.estimated_sample_rate_hz, 0.0)
+        # 再推进一个完整窗口：另一批样本后应算出实际速率
+        now[0] += 999_999_999
+        capture._count_samples(25)
+        self.assertAlmostEqual(capture.estimated_sample_rate_hz, 25.0, places=1)
+
+    def test_sample_rate_falls_back_to_config_before_estimate(self):
+        clock = lambda: time.monotonic_ns()
+        capture = BleGattCapture(EmgConfig(enabled=True, sample_rate_hz=1000), clock_ns=clock)
+        # 未估算时退回配置
+        self.assertEqual(capture._sample_rate_hz(), 1000)
+        # 手动设置估算后优先使用估算
+        capture.estimated_sample_rate_hz = 1200.0
+        self.assertEqual(capture._sample_rate_hz(), 1200)
+
+    def test_chunk_uses_effective_rate_falling_back_to_config(self):
+        rpmsg = _Rpmsg()
+        rpmsg.is_connected = True
+        config = EmgConfig(
+            enabled=True,
+            capture_backend="bluez",
+            ble_device_profile="esp32_emg",
+            channel_count=2,
+            raw_chunk_samples=2,
+            sample_rate_hz=1000,
+        )
+        manager = EmgManager(config, rpmsg_client=rpmsg)
+        # 无估算时组块采样率回退配置
+        manager._handle_raw_sample(EmgRawSample(1_000_000_000, 1, 0, (1, 2)))
+        manager._handle_raw_sample(EmgRawSample(1_000_000_001, 2, 1, (3, 4)))
+        self.assertEqual(len(rpmsg.chunks), 1)
+        self.assertEqual(rpmsg.chunks[0].sample_rate_hz, 1000)
+        # 给出 BLE 估算后，组块采用估算值
+        manager._ble.estimated_sample_rate_hz = 4831.0
+        manager._handle_raw_sample(EmgRawSample(1_000_000_002, 3, 2, (5, 6)))
+        manager._handle_raw_sample(EmgRawSample(1_000_000_003, 4, 3, (7, 8)))
+        self.assertEqual(len(rpmsg.chunks), 2)
+        self.assertEqual(rpmsg.chunks[1].sample_rate_hz, 4831)
 
 
 if __name__ == "__main__":

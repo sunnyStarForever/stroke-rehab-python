@@ -4,6 +4,14 @@ serial_device: "/dev/rfcomm0"
 serial_baud_rate: 460800
 ble_name_prefix: "ESP32_EMG"
 ble_address: ""
+# Number of simultaneously connected BLE EMG wearables. Each CH579 contributes
+# its EMG1 signal as one named body-part channel.
+device_count: 1
+devices:
+  - device_id: "emg_1"
+    placement: "部位 1"
+    ble_address: ""
+    enabled: true
 ble_service_uuid: "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 ble_command_rx_uuid: "7a7b0001-6f5d-4b44-9f23-8cdb0f7b9a01"
 ble_status_tx_uuid: "7a7b0002-6f5d-4b44-9f23-8cdb0f7b9a01"
@@ -11,16 +19,31 @@ ble_notify_char_uuid: "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 ble_command_timeout_ms: 5000
 ble_startup_timeout_ms: 15000
 ble_first_data_timeout_ms: 3000
+# Actively rediscover the saved MAC after a board/app restart instead of
+# relying on BlueZ's cache.
+ble_target_scan_seconds: 8
+# Match the proven example: let CH579 settle before enabling FFE4 notify.
+ble_gatt_settle_ms: 1000
+ble_multi_connect_delay_ms: 800
 ble_device_profile: "ch579_ads1292"
 ble_imu_enabled: false
 ch579_ble_name_prefix: ""
 ch579_control_char_uuid: "0000ffe1-0000-1000-8000-00805f9b34fb"
 ch579_data_char_uuid: "0000ffe4-0000-1000-8000-00805f9b34fb"
 ch579_emg_shift_bits: 8
+# Raw 24-bit values are always retained in CSV. These options condition only
+# the feature/RPMsg path and select what the waveform UI displays.
+signal_filter_enabled: true
+waveform_show_filtered: true
+filter_highpass_hz: 10.0
+filter_notch_hz: 50.0
+filter_notch_q: 30.0
 sample_rate_hz: 1000
 channel_count: 1
 raw_chunk_samples: 25
 window_size: 200
+plot_window_seconds: 20
+plot_max_points: 1200
 strict_real_mode: false
 rpmsg_enabled: true
 local_feature_fallback: true
@@ -29,5 +52,5 @@ rpmsg_data_device: "/dev/rpmsg0"
 rpmsg_endpoint_name: "emg_rpmsg"
 rpmsg_poll_timeout_ms: 5
 rpmsg_config_timeout_ms: 1500
-active_threshold: 800.0
-noise_threshold: 15.0
+active_threshold: 600.0
+noise_threshold: 12.0

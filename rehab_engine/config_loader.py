@@ -20,7 +20,7 @@ from ._stub import (
     DebugConfig,
     DepthSamplerConfig,
     DeviceConfig,
-    EmgConfig,
+    EmgConfig, EmgDeviceConfig,
     PipelineConfig,
     PoseConfig,
     SkeletonFilterConfig,
@@ -192,11 +192,27 @@ def load_pipeline_config(
 
     # --- Load local user preferences written by the settings page ---
     user_path = _user_config_path()
+    user_data = {}
     if user_path.exists():
         try:
-            _apply_config_dict(config, json.loads(user_path.read_text(encoding="utf-8")))
+            user_data = json.loads(user_path.read_text(encoding="utf-8"))
+            _apply_config_dict(config, user_data)
         except (OSError, json.JSONDecodeError) as exc:
             logger.warn(f"Unable to load user config {user_path}: {exc}")
+
+    # The pre-filter release persisted 15/800 as defaults. Once Linux-side
+    # conditioning is introduced those values no longer represent the same
+    # signal domain, so migrate only that exact legacy-default combination.
+    # Explicitly configured non-default thresholds remain untouched.
+    user_emg = user_data.get("emg", {}) if isinstance(user_data, dict) else {}
+    if (
+        isinstance(user_emg, dict)
+        and "signal_filter_enabled" not in user_emg
+        and float(getattr(config.emg, "noise_threshold", 15.0)) == 15.0
+        and float(getattr(config.emg, "active_threshold", 800.0)) == 800.0
+    ):
+        config.emg.noise_threshold = 12.0
+        config.emg.active_threshold = 600.0
 
     # --- Environment variable overrides ---
     _env_override(config)
@@ -215,6 +231,95 @@ def load_pipeline_config(
     config.emg.ch579_emg_shift_bits = max(
         0, min(23, int(getattr(config.emg, "ch579_emg_shift_bits", 8)))
     )
+    config.emg.signal_filter_enabled = bool(
+        getattr(config.emg, "signal_filter_enabled", True)
+    )
+    config.emg.waveform_show_filtered = bool(
+        getattr(config.emg, "waveform_show_filtered", True)
+    )
+    config.emg.filter_highpass_hz = max(
+        0.0, min(100.0, float(getattr(config.emg, "filter_highpass_hz", 10.0)))
+    )
+    config.emg.filter_notch_hz = max(
+        0.0, min(100.0, float(getattr(config.emg, "filter_notch_hz", 50.0)))
+    )
+    config.emg.filter_notch_q = max(
+        0.1, min(100.0, float(getattr(config.emg, "filter_notch_q", 30.0)))
+    )
+    config.emg.noise_threshold = max(
+        0.0, min(32767.0, float(getattr(config.emg, "noise_threshold", 12.0)))
+    )
+    config.emg.active_threshold = max(
+        config.emg.noise_threshold,
+        min(32767.0, float(getattr(config.emg, "active_threshold", 600.0))),
+    )
+    config.emg.plot_window_seconds = max(
+        1, min(120, int(getattr(config.emg, "plot_window_seconds", 20)))
+    )
+    config.emg.plot_max_points = max(
+        200, min(4000, int(getattr(config.emg, "plot_max_points", 1200)))
+    )
+    config.emg.ble_multi_connect_delay_ms = max(
+        0,
+        min(
+            3000,
+            int(getattr(config.emg, "ble_multi_connect_delay_ms", 800)),
+        ),
+    )
+    config.emg.ble_target_scan_seconds = max(
+        1,
+        min(
+            20,
+            int(getattr(config.emg, "ble_target_scan_seconds", 8)),
+        ),
+    )
+    config.emg.ble_gatt_settle_ms = max(
+        0,
+        min(
+            5000,
+            int(getattr(config.emg, "ble_gatt_settle_ms", 1000)),
+        ),
+    )
+    config.emg.device_count = max(
+        1, min(4, int(getattr(config.emg, "device_count", 1)))
+    )
+    legacy_ble_address = str(getattr(config.emg, "ble_address", "")).strip()
+    raw_devices = list(getattr(config.emg, "devices", []) or [])
+    devices = []
+    for index, raw in enumerate(raw_devices[:4]):
+        if isinstance(raw, EmgDeviceConfig):
+            device = raw
+        elif isinstance(raw, dict):
+            device = EmgDeviceConfig(
+                device_id=str(raw.get("device_id", f"emg_{index + 1}")),
+                placement=str(raw.get("placement", f"部位 {index + 1}")),
+                ble_address=str(raw.get("ble_address", "")),
+                enabled=bool(raw.get("enabled", True)),
+            )
+        else:
+            continue
+        device.device_id = device.device_id.strip() or f"emg_{index + 1}"
+        device.placement = device.placement.strip() or f"部位 {index + 1}"
+        device.ble_address = device.ble_address.strip()
+        devices.append(device)
+    if not devices:
+        devices.append(
+            EmgDeviceConfig(
+                device_id="emg_1",
+                placement="部位 1",
+                ble_address=legacy_ble_address,
+            )
+        )
+    elif not devices[0].ble_address and legacy_ble_address:
+        devices[0].ble_address = legacy_ble_address
+    while len(devices) < config.emg.device_count:
+        index = len(devices)
+        devices.append(EmgDeviceConfig(
+            device_id=f"emg_{index + 1}", placement=f"部位 {index + 1}"
+        ))
+    config.emg.devices = devices[:config.emg.device_count]
+    # Keep older code and deployment scripts working with the first slot.
+    config.emg.ble_address = config.emg.devices[0].ble_address
     if profile == "ch579_ads1292" and str(config.emg.capture_backend).lower() == "bluez":
         config.emg.channel_count = 1
 
@@ -286,6 +391,12 @@ def _env_override(config: PipelineConfig) -> None:
         config.emg.serial_device = os.environ["STROKE_EMG_SERIAL_DEVICE"]
     if os.environ.get("STROKE_EMG_BLE_ADDRESS"):
         config.emg.ble_address = os.environ["STROKE_EMG_BLE_ADDRESS"]
+        devices = list(getattr(config.emg, "devices", []) or [])
+        if devices:
+            if isinstance(devices[0], dict):
+                devices[0]["ble_address"] = config.emg.ble_address
+            else:
+                devices[0].ble_address = config.emg.ble_address
     if os.environ.get("STROKE_EMG_BLE_PROFILE"):
         config.emg.ble_device_profile = os.environ["STROKE_EMG_BLE_PROFILE"]
     if os.environ.get("STROKE_EMG_BLE_IMU"):
@@ -296,6 +407,14 @@ def _env_override(config: PipelineConfig) -> None:
         config.emg.local_feature_fallback = os.environ[
             "STROKE_EMG_LOCAL_FALLBACK"
         ] in ("1", "true", "True")
+    if os.environ.get("STROKE_EMG_PLOT_WINDOW_SECONDS"):
+        config.emg.plot_window_seconds = max(
+            1,
+            min(
+                120,
+                int(os.environ["STROKE_EMG_PLOT_WINDOW_SECONDS"]),
+            ),
+        )
     if os.environ.get("STROKE_EMG_STRICT_REAL"):
         config.emg.strict_real_mode = os.environ["STROKE_EMG_STRICT_REAL"] in (
             "1", "true", "True"

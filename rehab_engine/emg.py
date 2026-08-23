@@ -8,8 +8,11 @@ status and recording while an optional BLE library performs the I/O.
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 import math
 import os
+import re
 import select
 import struct
 import threading
@@ -17,6 +20,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
+from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from .recorder import EmgRecorder
@@ -285,7 +289,9 @@ class EmgBluetoothScanner:
                     rssi=rssi,
                 )
             )
-        devices.sort(key=lambda device: (device.name.lower(), device.address.lower()))
+        devices.sort(
+            key=lambda device: (-int(device.rssi), device.name.lower(), device.address.lower())
+        )
         return devices
 
 
@@ -324,6 +330,11 @@ class EmgRuntimeStatus:
     ble_status_timeouts: int = 0
     estimated_sample_rate_hz: float = 0.0
     latest_feature: Optional[EmgFeatureFrame] = None
+    configured_devices: int = 1
+    connected_devices: int = 0
+    device_labels: Tuple[str, ...] = ()
+    device_connected: Tuple[bool, ...] = ()
+    device_messages: Tuple[str, ...] = ()
 
 
 class EmgBleNotifyParser:
@@ -397,6 +408,7 @@ class Ch579EmgImuNotifyParser:
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._next_sequence = 0
+        self._last_timestamp_ns: Optional[int] = None
         self.discarded_bytes = 0
         self.frames = 0
 
@@ -407,6 +419,7 @@ class Ch579EmgImuNotifyParser:
     def reset(self) -> None:
         self._buffer.clear()
         self._next_sequence = 0
+        self._last_timestamp_ns = None
         self.discarded_bytes = 0
         self.frames = 0
 
@@ -462,17 +475,109 @@ class Ch579EmgImuNotifyParser:
             self._next_sequence = (self._next_sequence + 1) & 0xFFFFFFFF
             self.frames += 1
 
-        # A notification can contain several frames.  Reconstruct their sample
-        # times backwards from the common host arrival time to avoid assigning
-        # identical timestamps to a complete BLE burst.
-        if len(parsed) > 1:
+        # A notification can contain several frames. Reconstruct their sample
+        # times backwards from the common host arrival time, then enforce a
+        # strictly increasing host timeline across notifications. The latter
+        # matters when the estimated rate changes: a wider new interval can
+        # otherwise move the first frame of a BLE burst behind the prior burst.
+        if parsed:
             interval_ns = 1_000_000_000 // sample_rate_hz
             first_ts_ns = max(0, arrival_ts_ns - interval_ns * (len(parsed) - 1))
-            parsed = [
-                replace(sample, host_ts_ns=first_ts_ns + index * interval_ns)
-                for index, sample in enumerate(parsed)
-            ]
+            previous_ts_ns = self._last_timestamp_ns
+            timestamped = []
+            for index, sample in enumerate(parsed):
+                timestamp_ns = first_ts_ns + index * interval_ns
+                if previous_ts_ns is not None:
+                    timestamp_ns = max(timestamp_ns, previous_ts_ns + 1)
+                timestamped.append(replace(sample, host_ts_ns=timestamp_ns))
+                previous_ts_ns = timestamp_ns
+            parsed = timestamped
+            self._last_timestamp_ns = previous_ts_ns
         return parsed
+
+
+class EmgSignalFilter:
+    """Stateful high-pass plus mains-notch filter for one EMG channel.
+
+    The filter runs on Linux before 24-bit samples are shifted into RPMsg's
+    signed 16-bit payload. It deliberately has no adaptive gain so RMS values
+    remain comparable across time and sessions.
+    """
+
+    def __init__(
+        self,
+        highpass_hz: float = 10.0,
+        notch_hz: float = 50.0,
+        notch_q: float = 30.0,
+    ) -> None:
+        self.highpass_hz = max(0.0, float(highpass_hz))
+        self.notch_hz = max(0.0, float(notch_hz))
+        self.notch_q = max(0.1, float(notch_q))
+        self.reset()
+
+    def reset(self) -> None:
+        self._sample_rate_hz = 0.0
+        self._hp_alpha = 0.0
+        self._previous_x: Optional[float] = None
+        self._previous_hp = 0.0
+        self._notch_enabled = False
+        self._b0 = self._b1 = self._b2 = 0.0
+        self._a1 = self._a2 = 0.0
+        self._z1 = self._z2 = 0.0
+
+    def process(self, value: int, sample_rate_hz: float) -> float:
+        rate = max(1.0, float(sample_rate_hz))
+        if (
+            self._sample_rate_hz <= 0.0
+            or abs(rate - self._sample_rate_hz) / self._sample_rate_hz >= 0.25
+        ):
+            self._configure(rate)
+
+        current = float(value)
+        if self._previous_x is None:
+            # Initialise from the electrode baseline instead of emitting a
+            # full-scale startup impulse.
+            self._previous_x = current
+            highpassed = 0.0
+        elif self._hp_alpha > 0.0:
+            highpassed = self._hp_alpha * (
+                self._previous_hp + current - self._previous_x
+            )
+            self._previous_x = current
+            self._previous_hp = highpassed
+        else:
+            self._previous_x = current
+            highpassed = current
+
+        if not self._notch_enabled:
+            return highpassed
+        filtered = self._b0 * highpassed + self._z1
+        self._z1 = self._b1 * highpassed - self._a1 * filtered + self._z2
+        self._z2 = self._b2 * highpassed - self._a2 * filtered
+        return filtered
+
+    def _configure(self, sample_rate_hz: float) -> None:
+        self._sample_rate_hz = sample_rate_hz
+        cutoff = min(self.highpass_hz, sample_rate_hz * 0.45)
+        if cutoff > 0.0:
+            rc = 1.0 / (2.0 * math.pi * cutoff)
+            dt = 1.0 / sample_rate_hz
+            self._hp_alpha = rc / (rc + dt)
+        else:
+            self._hp_alpha = 0.0
+
+        self._notch_enabled = 0.0 < self.notch_hz < sample_rate_hz * 0.45
+        if self._notch_enabled:
+            omega = 2.0 * math.pi * self.notch_hz / sample_rate_hz
+            alpha = math.sin(omega) / (2.0 * self.notch_q)
+            a0 = 1.0 + alpha
+            cosine = math.cos(omega)
+            self._b0 = 1.0 / a0
+            self._b1 = -2.0 * cosine / a0
+            self._b2 = 1.0 / a0
+            self._a1 = -2.0 * cosine / a0
+            self._a2 = (1.0 - alpha) / a0
+        self._z1 = self._z2 = 0.0
 
 
 @dataclass(frozen=True)
@@ -884,10 +989,12 @@ class EmgRpmsgClient:
 class BleGattCapture:
     """Optional Bleak-based implementation of the firmware GATT handshake."""
 
-    def __init__(self, config: Any, scanner_cls=None, client_cls=None) -> None:
+    def __init__(self, config: Any, scanner_cls=None, client_cls=None,
+                 clock_ns=time.monotonic_ns) -> None:
         self._config = config
         self._scanner_cls = scanner_cls
         self._client_cls = client_cls
+        self._clock_ns = clock_ns
         self._parser = EmgBleNotifyParser()
         self._ch579_parser = Ch579EmgImuNotifyParser()
         self._sample_callback: Optional[Callable[[EmgRawSample], None]] = None
@@ -907,6 +1014,10 @@ class BleGattCapture:
         self.out_of_order_packets = 0
         self.command_errors = 0
         self.status_timeouts = 0
+        # 实际采样率估算：按 1 秒滑窗统计解码样本数，BLE 突发到达不影响慢时钟。
+        self._window_samples = 0
+        self._window_start_ns = 0
+        self.estimated_sample_rate_hz = 0.0
 
     @property
     def is_connected(self) -> bool:
@@ -943,10 +1054,7 @@ class BleGattCapture:
             target=self._thread_main, name="emg-ble-gatt", daemon=True
         )
         self._thread.start()
-        timeout_seconds = max(
-            2.0,
-            int(getattr(self._config, "ble_startup_timeout_ms", 15000)) / 1000.0,
-        )
+        timeout_seconds = self._startup_timeout_seconds()
         if not self._startup_done.wait(timeout_seconds):
             self.status_timeouts += 1
             self._emit(f"EMG BLE startup timeout after {timeout_seconds:.1f}s")
@@ -963,10 +1071,7 @@ class BleGattCapture:
         if loop is not None and stop_event is not None and loop.is_running():
             loop.call_soon_threadsafe(stop_event.set)
         if self._thread and self._thread is not threading.current_thread():
-            startup_timeout = max(
-                2.0,
-                int(getattr(self._config, "ble_startup_timeout_ms", 15000)) / 1000.0,
-            )
+            startup_timeout = self._startup_timeout_seconds()
             self._thread.join(timeout=max(self._command_timeout_seconds(), startup_timeout) + 2.0)
         self._thread = None
         self._connected.clear()
@@ -997,6 +1102,20 @@ class BleGattCapture:
         async with self._client_cls(target) as client:
             self._connected.set()
             if self._profile() == "ch579_ads1292":
+                settle_seconds = max(
+                    0.0,
+                    min(
+                        5.0,
+                        int(getattr(self._config, "ble_gatt_settle_ms", 1000))
+                        / 1000.0,
+                    ),
+                )
+                if settle_seconds:
+                    self._emit(
+                        f"EMG BLE CH579 connected; waiting {settle_seconds:.1f}s "
+                        "for GATT to settle"
+                    )
+                    await asyncio.sleep(settle_seconds)
                 await self._run_ch579(client)
             else:
                 await self._run_esp32(client)
@@ -1038,6 +1157,8 @@ class BleGattCapture:
             if sequence.accepted and self._sample_callback:
                 for sample in samples:
                     self._sample_callback(sample)
+            if sequence.accepted:
+                self._count_samples(len(samples))
 
         status_uuid = str(self._config.ble_status_tx_uuid)
         data_uuid = str(self._config.ble_notify_char_uuid)
@@ -1090,6 +1211,7 @@ class BleGattCapture:
             )
             if self._ch579_parser.discarded_bytes > discarded_before:
                 self.invalid_payloads += 1
+            self._count_samples(len(samples))
             if self._sample_callback:
                 for sample in samples:
                     self._sample_callback(sample)
@@ -1137,7 +1259,44 @@ class BleGattCapture:
     async def _resolve_target(self):
         address = str(getattr(self._config, "ble_address", "")).strip()
         if address:
-            return address
+            # Passing a raw MAC to BleakClient only works reliably when BlueZ
+            # still has that device cached.  Resolve it through an active scan
+            # on every startup, as the vendor example does, so a board reboot
+            # or cache eviction does not turn a valid saved selection into
+            # BleakDeviceNotFoundError.
+            timeout = float(
+                max(
+                    1,
+                    min(
+                        20,
+                        int(getattr(self._config, "ble_target_scan_seconds", 8)),
+                    ),
+                )
+            )
+            self._emit(f"EMG BLE scanning for selected device {address}")
+            finder = getattr(self._scanner_cls, "find_device_by_address", None)
+            if callable(finder):
+                target = await finder(address, timeout=timeout)
+                if target is not None:
+                    self._emit(f"EMG BLE selected device found: {address}")
+                    return target
+            else:
+                discovered = await self._scanner_cls.discover(timeout=timeout)
+                values = (
+                    discovered.values()
+                    if isinstance(discovered, dict)
+                    else discovered
+                )
+                for item in values:
+                    device = item[0] if isinstance(item, tuple) else item
+                    if str(getattr(device, "address", "")).strip().upper() == address.upper():
+                        self._emit(f"EMG BLE selected device found: {address}")
+                        return device
+            self._emit(
+                f"EMG BLE selected device {address} was not advertising during "
+                f"the {timeout:.0f}s scan"
+            )
+            return None
         prefix_field = (
             "ch579_ble_name_prefix"
             if self._profile() == "ch579_ads1292"
@@ -1166,11 +1325,53 @@ class BleGattCapture:
         return aliases.get(value, value or "esp32_emg")
 
     def _sample_rate_hz(self) -> int:
+        # 优先使用实际估算采样率；尚未估算出（前 1 秒窗口内）时才退回配置默认值。
+        if self.estimated_sample_rate_hz > 0.0:
+            return max(1, int(round(self.estimated_sample_rate_hz)))
         return max(1, int(getattr(self._config, "sample_rate_hz", 1000)))
+
+    def _count_samples(self, decoded: int) -> None:
+        """按 1 秒滑窗统计解码样本数，估算实际采样率。
+
+        BLE 通知按整包到达（ESP32 每包 25 样本、CH579 每包数个 26 字节帧），
+        但统计的是解码后的样本数而非到达包数，因此突发到达不会虚高采样率。
+        """
+        if decoded <= 0:
+            return
+        now = self._clock_ns()
+        if self._window_samples == 0:
+            self._window_start_ns = now
+        self._window_samples += decoded
+        elapsed = now - self._window_start_ns
+        if elapsed >= 1_000_000_000:
+            self.estimated_sample_rate_hz = (
+                self._window_samples * 1e9 / elapsed
+            )
+            self._window_samples = 0
 
     def _command_timeout_seconds(self) -> float:
         timeout_ms = max(1000, int(getattr(self._config, "ble_command_timeout_ms", 5000)))
         return timeout_ms / 1000.0
+
+    def _startup_timeout_seconds(self) -> float:
+        configured = max(
+            2.0,
+            int(getattr(self._config, "ble_startup_timeout_ms", 15000)) / 1000.0,
+        )
+        if self._profile() != "ch579_ads1292":
+            return configured
+        # Worst-case startup includes target discovery, GATT settling and the
+        # wait for the first complete 26-byte frame.  Old user configs commonly
+        # contain a 15 s timeout, which is shorter than that full sequence.
+        required = (
+            max(1, min(20, int(getattr(self._config, "ble_target_scan_seconds", 8))))
+            + max(0, min(5000, int(getattr(self._config, "ble_gatt_settle_ms", 1000))))
+            / 1000.0
+            + max(100, int(getattr(self._config, "ble_first_data_timeout_ms", 3000)))
+            / 1000.0
+            + 5.0
+        )
+        return max(configured, required)
 
     def _emit(self, message: str) -> None:
         callback = self._status_callback
@@ -1184,6 +1385,9 @@ class BleGattCapture:
         self.out_of_order_packets = 0
         self.command_errors = 0
         self.status_timeouts = 0
+        self._window_samples = 0
+        self._window_start_ns = 0
+        self.estimated_sample_rate_hz = 0.0
 
 
 class SerialEmgCapture:
@@ -1371,6 +1575,9 @@ class EmgManager:
         self._pending_values: List[int] = []
         self._pending_ts_ns = 0
         self._pending_seq = 0
+        self._raw_waveform = self._new_waveform_buffers()
+        self._filtered_waveform = self._new_waveform_buffers()
+        self._signal_filters = self._new_signal_filters()
 
     def set_on_feature(self, callback) -> None:
         self._feature_callback = callback
@@ -1403,6 +1610,13 @@ class EmgManager:
             return True
         self._running.set()
         self._fusion.clear()
+        with self._lock:
+            # Settings can be changed after EmgManager construction. Recreate
+            # the buffers at every start so the selected time window applies
+            # to the next acquisition without restarting the application.
+            self._raw_waveform = self._new_waveform_buffers()
+            self._filtered_waveform = self._new_waveform_buffers()
+            self._signal_filters = self._new_signal_filters()
         backend = str(getattr(self._config, "capture_backend", "serial")).lower()
         rpmsg_requested = bool(getattr(self._config, "rpmsg_enabled", True))
         rpmsg_connected = self._rpmsg.connect() if rpmsg_requested else False
@@ -1487,11 +1701,145 @@ class EmgManager:
         status.invalid_feature_packets = self._rpmsg.invalid_feature_packets
         status.rpmsg_errors += int(getattr(self._rpmsg, "protocol_errors", 0))
         status.parse_errors = self._serial.parse_errors
-        status.estimated_sample_rate_hz = self._serial.estimated_sample_rate_hz
+        # 实际采样率估算：报告当前激活后端（BLE 或串口）的估算值。
+        ble_rate = self._ble.estimated_sample_rate_hz
+        if ble_rate > 0.0:
+            status.estimated_sample_rate_hz = ble_rate
+        else:
+            status.estimated_sample_rate_hz = self._serial.estimated_sample_rate_hz
         return status
 
     def latest_feature(self) -> Optional[EmgFeatureFrame]:
         return self._fusion.latest()
+
+    def recent_waveform(
+        self, max_samples: Optional[int] = None
+    ) -> Tuple[Tuple[int, ...], ...]:
+        """Return the configured recent time window, downsampled for drawing."""
+        return self.waveform_snapshot(max_samples)[0]
+
+    def waveform_is_filtered(self) -> bool:
+        return self._show_filtered_waveform()
+
+    def waveform_snapshot(
+        self, max_samples: Optional[int] = None
+    ) -> Tuple[Tuple[Tuple[int, ...], ...], float]:
+        """Return peak-preserving plot samples and their actual time span."""
+        limit = max(
+            200,
+            min(
+                4000,
+                int(
+                    max_samples
+                    if max_samples is not None
+                    else getattr(self._config, "plot_max_points", 1200)
+                ),
+            ),
+        )
+        channel_count = max(
+            1, min(2, int(getattr(self._config, "channel_count", 1)))
+        )
+        window_ns = int(self._plot_window_seconds() * 1_000_000_000)
+        with self._lock:
+            waveform_buffers = (
+                self._filtered_waveform
+                if self._show_filtered_waveform()
+                else self._raw_waveform
+            )
+            latest_ts_ns = max(
+                (channel[-1][0] for channel in waveform_buffers[:channel_count] if channel),
+                default=0,
+            )
+            cutoff_ns = latest_ts_ns - window_ns
+            timed_channels = [
+                [(timestamp_ns, value) for timestamp_ns, value in waveform_buffers[index]
+                 if timestamp_ns >= cutoff_ns]
+                for index in range(channel_count)
+            ]
+        earliest_ts_ns = min(
+            (values[0][0] for values in timed_channels if values),
+            default=latest_ts_ns,
+        )
+        sample_period = 1.0 / max(
+            1, int(getattr(self._config, "sample_rate_hz", 1000))
+        )
+        duration_seconds = (
+            min(
+                self._plot_window_seconds(),
+                max(0.0, (latest_ts_ns - earliest_ts_ns) / 1_000_000_000.0)
+                + sample_period,
+            )
+            if latest_ts_ns else 0.0
+        )
+        return (
+            tuple(
+                self._downsample_waveform(
+                    tuple(value for _timestamp_ns, value in values), limit
+                )
+                for values in timed_channels
+            ),
+            duration_seconds,
+        )
+
+    def _plot_window_seconds(self) -> int:
+        return max(
+            1, min(120, int(getattr(self._config, "plot_window_seconds", 20)))
+        )
+
+    def _new_waveform_buffers(self):
+        sample_rate_hz = max(
+            1, min(5000, int(getattr(self._config, "sample_rate_hz", 1000)))
+        )
+        capacity = max(
+            600,
+            min(600_000, sample_rate_hz * self._plot_window_seconds()),
+        )
+        return [deque(maxlen=capacity) for _ in range(2)]
+
+    def _new_signal_filters(self):
+        return [
+            EmgSignalFilter(
+                highpass_hz=float(getattr(self._config, "filter_highpass_hz", 10.0)),
+                notch_hz=float(getattr(self._config, "filter_notch_hz", 50.0)),
+                notch_q=float(getattr(self._config, "filter_notch_q", 30.0)),
+            )
+            for _ in range(2)
+        ]
+
+    def _filter_enabled(self) -> bool:
+        profile = str(
+            getattr(self._config, "ble_device_profile", "esp32_emg")
+        ).lower()
+        backend = str(getattr(self._config, "capture_backend", "serial")).lower()
+        return (
+            backend == "bluez"
+            and profile in ("ch579", "ch579_emg", "ch579_ads1292")
+            and bool(getattr(self._config, "signal_filter_enabled", True))
+        )
+
+    def _show_filtered_waveform(self) -> bool:
+        return self._filter_enabled() and bool(
+            getattr(self._config, "waveform_show_filtered", True)
+        )
+
+    @staticmethod
+    def _downsample_waveform(values: Tuple[int, ...], limit: int) -> Tuple[int, ...]:
+        """Reduce a long trace while retaining each bucket's extrema."""
+        if len(values) <= limit:
+            return values
+        bucket_count = max(1, limit // 2)
+        result = []
+        for bucket in range(bucket_count):
+            start = (bucket * len(values)) // bucket_count
+            end = ((bucket + 1) * len(values)) // bucket_count
+            segment = values[start:max(start + 1, end)]
+            minimum = min(enumerate(segment), key=lambda item: item[1])
+            maximum = max(enumerate(segment), key=lambda item: item[1])
+            extrema = (minimum, maximum) if minimum[0] <= maximum[0] else (maximum, minimum)
+            result.append(extrema[0][1])
+            if extrema[1][0] != extrema[0][0]:
+                result.append(extrema[1][1])
+        return tuple(result[:limit])
 
     def nearest_feature(
         self, host_ts_ns: int, max_delta_ns: int = 300_000_000
@@ -1522,17 +1870,58 @@ class EmgManager:
             self._status.ble_connected = False
         self._emit_status("EMG BLE disconnected")
 
+    def _effective_sample_rate_hz(self) -> int:
+        """组块时填给 CPU1 的采样率：优先用当前激活后端的实际估算值。
+
+        BLE/串口后端各自维护 1 秒滑窗估算（``estimated_sample_rate_hz``），
+        尚未估算出时退回配置默认值，避免以固定频率向 CPU1 报告。
+        """
+        backend = str(getattr(self._config, "capture_backend", "serial")).lower()
+        if backend == "bluez":
+            rate = getattr(self._ble, "estimated_sample_rate_hz", 0.0)
+        else:
+            rate = getattr(self._serial, "estimated_sample_rate_hz", 0.0)
+        if rate and rate > 0.0:
+            return max(1, int(round(rate)))
+        return max(1, int(getattr(self._config, "sample_rate_hz", 1000)))
+
     def _handle_raw_sample(self, sample: EmgRawSample) -> None:
         chunk = None
         self._recorder.record_raw_sample(sample)
         processing_channels = sample.channels
         profile = str(getattr(self._config, "ble_device_profile", "esp32_emg")).lower()
         backend = str(getattr(self._config, "capture_backend", "serial")).lower()
+        filtered_channels = tuple(int(value) for value in sample.channels)
+        if self._filter_enabled():
+            sample_rate_hz = self._effective_sample_rate_hz()
+            filtered_channels = tuple(
+                int(round(self._signal_filters[index].process(value, sample_rate_hz)))
+                for index, value in enumerate(sample.channels[:2])
+            )
         if backend == "bluez" and profile in ("ch579", "ch579_emg", "ch579_ads1292"):
             shift = max(0, min(23, int(getattr(self._config, "ch579_emg_shift_bits", 8))))
-            processing_channels = tuple(int(value) >> shift for value in sample.channels[:1])
+            processing_channels = tuple(
+                int(value) >> shift for value in filtered_channels[:1]
+            )
         with self._lock:
             self._status.raw_samples += 1
+            for index, value in enumerate(sample.channels[:2]):
+                self._raw_waveform[index].append((sample.host_ts_ns, int(value)))
+                filtered_value = (
+                    filtered_channels[index]
+                    if index < len(filtered_channels)
+                    else int(value)
+                )
+                self._filtered_waveform[index].append(
+                    (sample.host_ts_ns, int(filtered_value))
+                )
+                cutoff_ns = (
+                    sample.host_ts_ns
+                    - self._plot_window_seconds() * 1_000_000_000
+                )
+                for waveform in (self._raw_waveform, self._filtered_waveform):
+                    while waveform[index] and waveform[index][0][0] < cutoff_ns:
+                        waveform[index].popleft()
             if (
                 self._rpmsg.is_connected
                 or self._local_feature_active
@@ -1559,7 +1948,7 @@ class EmgManager:
                     chunk = EmgRawChunk(
                         host_ts_ns=self._pending_ts_ns,
                         seq=self._pending_seq,
-                        sample_rate_hz=int(getattr(self._config, "sample_rate_hz", 1000)),
+                        sample_rate_hz=self._effective_sample_rate_hz(),
                         channel_count=channel_count,
                         interleaved_samples=tuple(self._pending_values),
                     )
@@ -1649,15 +2038,529 @@ class EmgManager:
             self._status_callback(status)
 
 
+@dataclass(frozen=True)
+class _EmgDeviceSpec:
+    device_id: str
+    placement: str
+    ble_address: str
+
+
+class MultiEmgManager:
+    """Aggregate several independent wearable EMG links into UI channels.
+
+    A single-device configuration deliberately delegates to ``EmgManager`` so
+    legacy RPMsg behaviour and file layout remain unchanged.  With two or more
+    BLE devices each link uses local feature processing because the deployed
+    CPU1 firmware exposes one RPMsg endpoint only.
+    """
+
+    MAX_DEVICES = 4
+
+    def __init__(self, config: Any, manager_factory=None,
+                 bluetooth_scanner: Optional[EmgBluetoothScanner] = None) -> None:
+        self._config = config
+        self._manager_factory = manager_factory or EmgManager
+        self._scanner = bluetooth_scanner or EmgBluetoothScanner()
+        self._managers: List[EmgManager] = []
+        self._manager_configs: List[Any] = []
+        self._specs: List[_EmgDeviceSpec] = []
+        self._signature = None
+        self._status_callback = None
+        self._feature_callback = None
+        self._recording_root: Optional[Path] = None
+        self._recording_dirs: List[Path] = []
+        self._last_message = ""
+        self._lock = threading.RLock()
+        self._ensure_managers()
+
+    def _device_specs(self) -> List[_EmgDeviceSpec]:
+        backend = str(getattr(self._config, "capture_backend", "serial")).lower()
+        requested = max(
+            1, min(self.MAX_DEVICES, int(getattr(self._config, "device_count", 1)))
+        )
+        if backend != "bluez":
+            requested = 1
+        raw_devices = list(getattr(self._config, "devices", []) or [])
+        specs = []
+        for index in range(requested):
+            raw = raw_devices[index] if index < len(raw_devices) else None
+            if isinstance(raw, dict):
+                enabled = bool(raw.get("enabled", True))
+                device_id = str(raw.get("device_id", f"emg_{index + 1}"))
+                placement = str(raw.get("placement", f"部位 {index + 1}"))
+                address = str(raw.get("ble_address", ""))
+            elif raw is not None:
+                enabled = bool(getattr(raw, "enabled", True))
+                device_id = str(getattr(raw, "device_id", f"emg_{index + 1}"))
+                placement = str(getattr(raw, "placement", f"部位 {index + 1}"))
+                address = str(getattr(raw, "ble_address", ""))
+            else:
+                enabled = True
+                device_id = f"emg_{index + 1}"
+                placement = f"部位 {index + 1}"
+                address = ""
+            if not enabled:
+                continue
+            if index == 0 and not address.strip():
+                address = str(getattr(self._config, "ble_address", ""))
+            specs.append(_EmgDeviceSpec(
+                device_id.strip() or f"emg_{index + 1}",
+                placement.strip() or f"部位 {index + 1}",
+                address.strip(),
+            ))
+        return specs
+
+    def _ensure_managers(self) -> None:
+        specs = self._device_specs()
+        signature = (
+            str(getattr(self._config, "capture_backend", "serial")),
+            str(getattr(self._config, "ble_device_profile", "esp32_emg")),
+            tuple((item.device_id, item.placement, item.ble_address) for item in specs),
+        )
+        with self._lock:
+            if signature == self._signature and self._managers:
+                return
+            if any(manager.runtime_status().running for manager in self._managers):
+                return
+            managers = []
+            child_configs = []
+            for spec in specs:
+                child = copy.deepcopy(self._config)
+                child.device_count = 1
+                child.devices = []
+                child.ble_address = spec.ble_address
+                if len(specs) > 1:
+                    child.rpmsg_enabled = False
+                    child.local_feature_fallback = True
+                manager = self._manager_factory(child)
+                manager.set_on_status(
+                    lambda _status, device_id=spec.device_id:
+                    self._on_child_status(device_id)
+                )
+                manager.set_on_feature(
+                    lambda _frame, device_id=spec.device_id:
+                    self._on_child_feature(device_id)
+                )
+                managers.append(manager)
+                child_configs.append(child)
+            self._specs = specs
+            self._managers = managers
+            self._manager_configs = child_configs
+            self._signature = signature
+
+    def set_on_feature(self, callback) -> None:
+        self._feature_callback = callback
+
+    def set_on_status(self, callback) -> None:
+        self._status_callback = callback
+
+    def start(self) -> bool:
+        self._ensure_managers()
+        self._last_message = ""
+        if not bool(getattr(self._config, "enabled", False)):
+            self._emit_status()
+            return True
+        if not self._managers:
+            self._emit_status("未配置肌电设备")
+            return False
+        backend = str(getattr(self._config, "capture_backend", "serial")).lower()
+        if backend == "bluez":
+            addresses = [item.ble_address.upper() for item in self._specs]
+            if any(not address for address in addresses):
+                self._emit_status("存在未选择蓝牙设备的肌电部位")
+                return False
+            if len(addresses) != len(set(addresses)):
+                self._emit_status("多个肌电部位不能选择同一个蓝牙设备")
+                return False
+
+        # The Phytium board's BlueZ controller can discover multiple devices,
+        # but simultaneous GATT negotiation made one CH579 link receive only a
+        # few samples and then hit its startup timeout.  Complete each device's
+        # first-frame handshake before opening the next link.  Established
+        # streams continue concurrently after this short staged startup.
+        results = []
+        settle_seconds = max(
+            0.0,
+            min(
+                3.0,
+                int(getattr(self._config, "ble_multi_connect_delay_ms", 800))
+                / 1000.0,
+            ),
+        )
+        for index, manager in enumerate(self._managers):
+            try:
+                result = bool(manager.start())
+            except Exception:
+                result = False
+            results.append(result)
+            if result and index + 1 < len(self._managers) and settle_seconds > 0.0:
+                time.sleep(settle_seconds)
+
+        successes = sum(bool(value) for value in results)
+        strict = bool(getattr(self._config, "strict_real_mode", False))
+        if successes == 0 or (strict and successes != len(results)):
+            self.stop()
+            self._emit_status(
+                f"肌电设备连接失败：{successes}/{len(results)} 台已连接"
+            )
+            return False
+        self._emit_status()
+        return True
+
+    def stop(self) -> None:
+        threads = [
+            threading.Thread(
+                target=manager.stop,
+                name=f"emg-device-stop-{index + 1}", daemon=True,
+            )
+            for index, manager in enumerate(self._managers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20.0)
+        self._emit_status("EMG stopped")
+
+    def start_recording(self, action_dir: str) -> bool:
+        self._ensure_managers()
+        if len(self._managers) <= 1:
+            return bool(self._managers and self._managers[0].start_recording(action_dir))
+        root = Path(action_dir)
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            device_root = root / "emg_devices"
+            device_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+        started = []
+        directories = []
+        for index, (spec, manager) in enumerate(zip(self._specs, self._managers)):
+            safe = re.sub(r"[^0-9A-Za-z_-]+", "_", spec.placement).strip("_")
+            directory = device_root / f"{index + 1:02d}_{safe or spec.device_id}"
+            if not manager.start_recording(str(directory)):
+                for previous in started:
+                    previous.stop_recording()
+                return False
+            started.append(manager)
+            directories.append(directory)
+        self._recording_root = root
+        self._recording_dirs = directories
+        manifest = {
+            "version": 1,
+            "devices": [
+                {
+                    "device_id": spec.device_id,
+                    "placement": spec.placement,
+                    "ble_address": spec.ble_address,
+                    "directory": str(directory.relative_to(root)),
+                }
+                for spec, directory in zip(self._specs, directories)
+            ],
+        }
+        try:
+            (root / "emg_devices.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        return True
+
+    def stop_recording(self) -> None:
+        if len(self._managers) <= 1:
+            if self._managers:
+                self._managers[0].stop_recording()
+            return
+        for manager in self._managers:
+            manager.stop_recording()
+        self._write_aggregate_summary()
+        self._recording_root = None
+        self._recording_dirs = []
+
+    def _write_aggregate_summary(self) -> None:
+        if self._recording_root is None:
+            return
+        device_summaries = []
+        for spec, directory in zip(self._specs, self._recording_dirs):
+            try:
+                summary = json.loads(
+                    (directory / "emg_summary.json").read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError):
+                summary = {}
+            summary["device_id"] = spec.device_id
+            summary["placement"] = spec.placement
+            device_summaries.append(summary)
+        weights = [max(0, int(item.get("feature_rows", 0) or 0)) for item in device_summaries]
+        total_weight = sum(weights)
+
+        def weighted(key: str) -> float:
+            if total_weight:
+                return sum(
+                    float(item.get(key, 0.0) or 0.0) * weight
+                    for item, weight in zip(device_summaries, weights)
+                ) / total_weight
+            return 0.0
+
+        aggregate = {
+            "source_mode": "real",
+            "capture_backend": str(getattr(self._config, "capture_backend", "bluez")),
+            "device_profile": str(getattr(self._config, "ble_device_profile", "unknown")),
+            "feature_backend": "local-multi",
+            "device_count": len(device_summaries),
+            "devices": device_summaries,
+            "raw_rows": sum(int(item.get("raw_rows", 0) or 0) for item in device_summaries),
+            "feature_rows": total_weight,
+            "feature_frames": sum(int(item.get("feature_frames", 0) or 0) for item in device_summaries),
+            "active_ratio": weighted("active_ratio"),
+            "fatigue_ratio": weighted("fatigue_ratio"),
+            "tremor_ratio": weighted("tremor_ratio"),
+            "avg_rms": weighted("avg_rms"),
+            "max_rms": max(
+                (float(item.get("max_rms", 0.0) or 0.0) for item in device_summaries),
+                default=0.0,
+            ),
+            "avg_fatigue_index": weighted("avg_fatigue_index"),
+            "link_state": self.runtime_status().link_state,
+        }
+        try:
+            (self._recording_root / "emg_summary.json").write_text(
+                json.dumps(aggregate, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+    def runtime_status(self) -> EmgRuntimeStatus:
+        self._ensure_managers()
+        statuses = [manager.runtime_status() for manager in self._managers]
+        connected_flags = tuple(status.ble_connected for status in statuses)
+        connected = sum(connected_flags)
+        total = len(statuses)
+        running = any(status.running for status in statuses)
+        all_connected = bool(total) and connected == total
+        partial = 0 < connected < total
+        if not bool(getattr(self._config, "enabled", False)):
+            message = "EMG disabled"
+            link_state = "disabled"
+        elif all_connected:
+            message = f"{connected}/{total} 台肌电设备已连接"
+            link_state = "real-ok"
+        elif partial:
+            waiting = "、".join(
+                spec.placement for spec, ready in zip(self._specs, connected_flags)
+                if not ready
+            )
+            message = f"{connected}/{total} 台已连接；等待：{waiting}"
+            link_state = "real-degraded"
+        elif running:
+            message = f"正在连接 {total} 台肌电设备"
+            link_state = "real-connecting"
+        else:
+            child_errors = [status.message for status in statuses if status.message]
+            message = (
+                self._last_message
+                or (child_errors[0] if total == 1 and child_errors else "肌电设备未连接")
+            )
+            link_state = "real-failed" if child_errors else "disabled"
+        aggregate = EmgRuntimeStatus(
+            enabled=bool(getattr(self._config, "enabled", False)),
+            running=running,
+            ble_connected=all_connected,
+            rpmsg_connected=bool(total == 1 and statuses and statuses[0].rpmsg_connected),
+            recording=any(status.recording for status in statuses),
+            mode="real" if bool(getattr(self._config, "enabled", False)) else "disabled",
+            link_state=link_state,
+            capture_backend=str(getattr(self._config, "capture_backend", "serial")),
+            device_profile=str(getattr(self._config, "ble_device_profile", "esp32_emg")),
+            feature_backend=(
+                "local-multi" if total > 1
+                else (statuses[0].feature_backend if statuses else "disabled")
+            ),
+            message=message,
+            configured_devices=total,
+            connected_devices=connected,
+            device_labels=tuple(spec.placement for spec in self._specs),
+            device_connected=connected_flags,
+            device_messages=tuple(status.message for status in statuses),
+        )
+        for name in (
+            "raw_samples", "raw_chunks", "feature_frames", "parse_errors",
+            "invalid_payloads", "dropped_packets", "duplicate_packets",
+            "out_of_order_packets", "rpmsg_errors", "invalid_feature_packets",
+            "ble_command_errors", "ble_status_timeouts",
+        ):
+            setattr(aggregate, name, sum(int(getattr(item, name, 0)) for item in statuses))
+        rates = [float(status.estimated_sample_rate_hz or 0.0) for status in statuses]
+        aggregate.estimated_sample_rate_hz = max(rates, default=0.0)
+        aggregate.latest_feature = self.latest_feature()
+        return aggregate
+
+    def latest_feature(self) -> Optional[EmgFeatureFrame]:
+        return self._combine_features(lambda manager: manager.latest_feature())
+
+    def nearest_feature(
+        self, host_ts_ns: int, max_delta_ns: int = 300_000_000
+    ) -> Optional[EmgFeatureFrame]:
+        return self._combine_features(
+            lambda manager: manager.nearest_feature(host_ts_ns, max_delta_ns)
+        )
+
+    def _combine_features(self, getter) -> Optional[EmgFeatureFrame]:
+        frames = [getter(manager) for manager in self._managers]
+        if not any(frame is not None for frame in frames):
+            return None
+        channels = []
+        channel_index = 0
+        for config, frame in zip(self._manager_configs, frames):
+            expected = self._expected_channels(config)
+            available = tuple(frame.channels) if frame is not None else ()
+            for local_index in range(expected):
+                if local_index < len(available):
+                    channels.append(replace(available[local_index], channel=channel_index))
+                else:
+                    channels.append(EmgChannelFeature(channel_index, valid=False))
+                channel_index += 1
+        available_frames = [frame for frame in frames if frame is not None]
+        return EmgFeatureFrame(
+            host_ts_ns=max(frame.host_ts_ns for frame in available_frames),
+            seq=max(frame.seq for frame in available_frames),
+            sample_rate_hz=max(frame.sample_rate_hz for frame in available_frames),
+            channels=tuple(channels),
+        )
+
+    def recent_waveform(
+        self, max_samples: Optional[int] = None
+    ) -> Tuple[Tuple[int, ...], ...]:
+        return self.waveform_snapshot(max_samples)[0]
+
+    def waveform_is_filtered(self) -> bool:
+        return bool(self._managers) and all(
+            manager.waveform_is_filtered() for manager in self._managers
+        )
+
+    def waveform_snapshot(
+        self, max_samples: Optional[int] = None
+    ) -> Tuple[Tuple[Tuple[int, ...], ...], float]:
+        channels = []
+        durations = []
+        for config, manager in zip(self._manager_configs, self._managers):
+            waveform, duration = manager.waveform_snapshot(max_samples)
+            expected = self._expected_channels(config)
+            for index in range(expected):
+                channels.append(waveform[index] if index < len(waveform) else ())
+                durations.append(duration if index < len(waveform) else 0.0)
+        return tuple(channels), max(durations, default=0.0)
+
+    def waveform_metadata(self) -> Tuple[Tuple[str, ...], Tuple[int, ...], Tuple[float, ...], Tuple[bool, ...]]:
+        labels = []
+        rates = []
+        durations = []
+        connected = []
+        statuses = [manager.runtime_status() for manager in self._managers]
+        for spec, config, manager, status in zip(
+            self._specs, self._manager_configs, self._managers, statuses
+        ):
+            waveform, duration = manager.waveform_snapshot()
+            expected = self._expected_channels(config)
+            rate = int(round(status.estimated_sample_rate_hz or 0.0))
+            if rate <= 0 and any(waveform):
+                rate = int(getattr(config, "sample_rate_hz", 0) or 0)
+            for index in range(expected):
+                labels.append(
+                    spec.placement if expected == 1
+                    else f"{spec.placement} EMG{index + 1}"
+                )
+                rates.append(rate)
+                durations.append(duration if index < len(waveform) else 0.0)
+                connected.append(bool(status.ble_connected))
+        return tuple(labels), tuple(rates), tuple(durations), tuple(connected)
+
+    def channel_labels(self) -> Tuple[str, ...]:
+        return self.waveform_metadata()[0]
+
+    def summary_for_interval(self, start_ns: int, end_ns: int) -> EmgIntervalSummary:
+        summaries = [
+            manager.summary_for_interval(start_ns, end_ns)
+            for manager in self._managers
+        ]
+        observations = sum(item.channel_observations for item in summaries)
+        if observations <= 0:
+            return EmgIntervalSummary(
+                frame_count=sum(item.frame_count for item in summaries)
+            )
+        return EmgIntervalSummary(
+            frame_count=sum(item.frame_count for item in summaries),
+            channel_observations=observations,
+            active_ratio=sum(item.active_ratio * item.channel_observations for item in summaries) / observations,
+            fatigue_ratio=sum(item.fatigue_ratio * item.channel_observations for item in summaries) / observations,
+            tremor_ratio=sum(item.tremor_ratio * item.channel_observations for item in summaries) / observations,
+            avg_rms=sum(item.avg_rms * item.channel_observations for item in summaries) / observations,
+            max_rms=max((item.max_rms for item in summaries), default=0.0),
+            avg_fatigue_index=sum(
+                item.avg_fatigue_index * item.channel_observations for item in summaries
+            ) / observations,
+            dominant_state=max(
+                summaries, key=lambda item: item.channel_observations
+            ).dominant_state,
+        )
+
+    def scan_devices(self, seconds: int = 4) -> EmgBluetoothScanResult:
+        return self._scanner.scan(seconds)
+
+    def connect_ble(self, address_or_name_or_device_path: str) -> bool:
+        value = str(address_or_name_or_device_path).strip()
+        if not value:
+            return False
+        self._config.ble_address = value
+        devices = list(getattr(self._config, "devices", []) or [])
+        if devices:
+            if isinstance(devices[0], dict):
+                devices[0]["ble_address"] = value
+            else:
+                devices[0].ble_address = value
+        self._signature = None
+        return True
+
+    def disconnect_ble(self) -> None:
+        self.stop()
+
+    @staticmethod
+    def _expected_channels(config: Any) -> int:
+        profile = str(getattr(config, "ble_device_profile", "esp32_emg")).lower()
+        if profile in ("ch579", "ch579_emg", "ch579_ads1292"):
+            return 1
+        return max(1, min(2, int(getattr(config, "channel_count", 1))))
+
+    def _on_child_status(self, _device_id: str) -> None:
+        self._emit_status()
+
+    def _on_child_feature(self, _device_id: str) -> None:
+        if self._feature_callback:
+            frame = self.latest_feature()
+            if frame is not None:
+                self._feature_callback(frame)
+
+    def _emit_status(self, message: str = "") -> None:
+        if message:
+            self._last_message = message
+        if not self._status_callback:
+            return
+        status = self.runtime_status()
+        if message:
+            status.message = message
+        self._status_callback(status)
+
+
 __all__ = [
     "BleGattCapture",
     "BleSequenceResult",
     "Ch579EmgImuNotifyParser",
+    "EmgSignalFilter",
     "EmgBleNotifyParser",
     "EmgChannelFeature",
     "EmgFeatureFrame",
     "EmgImuSample",
     "EmgManager",
+    "MultiEmgManager",
     "EmgMuscleState",
     "EmgRawSample",
     "EmgRawChunk",

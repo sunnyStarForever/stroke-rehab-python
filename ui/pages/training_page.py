@@ -128,6 +128,7 @@ class TrainingPage(QWidget):
         self._pending_end = None
         self._shutdown_requested = False
         self._score_generation = 0
+        self._score_retry_count = 0
         self._start_generation = 0
         self._emg_debug_generation = 0
         self._emg_debug_state = "stopped"
@@ -694,6 +695,14 @@ class TrainingPage(QWidget):
         self._update_state(TrainingState.STARTING_CAPTURE)
         self._append_feedback("正在后台连接真实彩色/深度相机并初始化模型…")
 
+        # Start the scoring imports before the camera/inference workers occupy
+        # CPU0.  Previously prewarming began only after the full pipeline was
+        # live, and the board could miss the 20-second handshake deadline.
+        self._score_retry_count = 0
+        if self._current_course and self._current_course.actions:
+            self._ensure_score_service(
+                self._current_course.actions[0], self._skeleton_fps(), prewarm=True)
+
         def _start_pipeline():
             try:
                 ok = self._pipeline.start()
@@ -715,15 +724,25 @@ class TrainingPage(QWidget):
             return
         if self._emg_debug_state == "stopped":
             if not self._config.emg.enabled:
-                InfoBar.warning(
-                    "肌电未启用", "请先在设置页启用肌电采集。",
-                    duration=5000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+                self._append_feedback("肌电未启用：请先在设置页启用肌电采集。")
                 return
+            configured_devices = list(getattr(self._config.emg, "devices", []) or [])
+            device_count = max(1, int(getattr(self._config.emg, "device_count", 1)))
+            selected_addresses = []
+            for index in range(device_count):
+                raw = configured_devices[index] if index < len(configured_devices) else None
+                if isinstance(raw, dict):
+                    selected_addresses.append(str(raw.get("ble_address", "")).strip())
+                elif raw is not None:
+                    selected_addresses.append(str(getattr(raw, "ble_address", "")).strip())
+                else:
+                    selected_addresses.append(
+                        self._config.emg.ble_address.strip() if index == 0 else ""
+                    )
             if (self._config.emg.capture_backend == "bluez"
-                    and not self._config.emg.ble_address.strip()):
-                InfoBar.warning(
-                    "未选择 BLE 设备", "请先在设置页扫描并选择肌电设备。",
-                    duration=5000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+                    and any(not address for address in selected_addresses)):
+                self._append_feedback(
+                    "未选择 BLE 设备：请先在设置页为每个肌电部位选择不同的蓝牙设备。")
                 return
             self._emg_debug_generation += 1
             generation = self._emg_debug_generation
@@ -769,10 +788,20 @@ class TrainingPage(QWidget):
 
         if action == "start" and ok:
             self._emg_debug_state = "running"
-            self._append_feedback("独立 EMG 调试已启动：BLE 已连接，实时波形正在刷新。")
-            InfoBar.success(
-                "肌电连接成功", "当前仅运行 EMG，不依赖 RGB/Depth 相机。",
-                duration=4000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+            runtime_status = self._pipeline.emg_status
+            configured = getattr(runtime_status, "configured_devices", 1)
+            connected = getattr(runtime_status, "connected_devices", configured)
+            partial = (
+                isinstance(configured, (int, float))
+                and isinstance(connected, (int, float))
+                and int(configured) > 1
+                and int(connected) < int(configured)
+            )
+            if partial:
+                detail = str(getattr(runtime_status, "message", message) or message)
+                self._append_feedback(f"独立 EMG 调试已启动，但仅部分设备连接：{detail}")
+            else:
+                self._append_feedback("独立 EMG 调试已启动：全部 BLE 设备已连接，实时波形正在刷新。")
         elif action == "start":
             self._emg_debug_state = "stopped"
             self._append_feedback(f"独立 EMG 调试启动失败：{message}")
@@ -799,6 +828,10 @@ class TrainingPage(QWidget):
                 self._pipeline.stop()
             return
         if not ok:
+            self._score_generation += 1
+            if self._score_bridge:
+                self._score_bridge.stop()
+                self._score_bridge = None
             self._update_state(TrainingState.IDLE)
             self._append_feedback(f"Pipeline 启动失败：{message}")
             InfoBar.error("启动失败", message,
@@ -810,6 +843,14 @@ class TrainingPage(QWidget):
         self._update_state(TrainingState.CAPTURING)
         self._append_feedback(
             "采集已启动，请确认摄像头和骨骼显示正常后点击“开始训练”。")
+        # If an early prewarm genuinely failed, retry once now that capture is
+        # ready.  A healthy/running bridge is reused without another process.
+        if (self._current_course and self._current_course.actions
+                and (self._score_bridge is None
+                     or not (self._score_bridge.is_running
+                             or self._score_bridge.is_starting))):
+            self._ensure_score_service(
+                self._current_course.actions[0], self._skeleton_fps(), prewarm=True)
         self._voice.speak(
             "采集已启动，请确认骨骼显示后开始训练",
             key="capture_ready", priority=2, force=True)
@@ -1126,54 +1167,99 @@ class TrainingPage(QWidget):
             summary["csv_path"] = self._current_action_csv
         self._write_course_summary(False)
 
-        # Start scoring for this action
+        # Reuse a prewarmed/running process.  If it is still importing its
+        # dependencies, ScoreBridge buffers these first movement frames.
         if self._pipeline.is_running:
-            fps = self._skeleton_fps()
-            if self._score_bridge:
-                self._score_bridge.stop()
-            bridge = ScoreBridge()
-            bridge.on_score_updated = self.score_received.emit
-            bridge.on_error = self.score_failed.emit
-            bridge.on_debug_state = self._on_debug_state_received
-            self._score_bridge = bridge
-            self._score_generation += 1
-            generation = self._score_generation
-            self._append_feedback("正在后台启动实时评分…")
+            self._ensure_score_service(action, self._skeleton_fps())
 
-            # Reset debug panel data for the new action
-            self._debug_panel.reset()
+    def _ensure_score_service(self, action, fps: float, prewarm: bool = False) -> bool:
+        if action is None or (not prewarm and not self._pipeline.is_running):
+            return False
+        bridge = self._score_bridge
+        if bridge is not None:
+            if bridge.is_running:
+                if bridge.set_action(action.action_id, fps):
+                    self._debug_panel.reset()
+                    self._append_feedback(
+                        f"实时评分已就绪：{action.name_cn}。"
+                        if not prewarm else
+                        f"评分服务已预热：{action.name_cn}。")
+                    return True
+                bridge.stop()
+            elif (bridge.is_starting
+                  and bridge.requested_action_id == action.action_id):
+                self._append_feedback(
+                    "评分服务正在预热；若立即开始动作，起始骨架帧会自动缓存。")
+                return True
+            else:
+                bridge.stop()
 
-            def _start_scoring():
-                ok = bridge.start(action.action_id, fps)
-                try:
-                    self.score_start_finished.emit(generation, bridge, ok)
-                except RuntimeError:
-                    bridge.stop()
+        bridge = ScoreBridge()
+        bridge.on_score_updated = self.score_received.emit
+        bridge.on_error = self.score_failed.emit
+        bridge.on_debug_state = self._on_debug_state_received
+        self._score_bridge = bridge
+        self._score_generation += 1
+        generation = self._score_generation
+        self._append_feedback(
+            "正在预热实时评分服务…" if prewarm else
+            "正在后台启动实时评分；起始动作帧将自动缓存…")
+        self._debug_panel.reset()
 
-            threading.Thread(
-                target=_start_scoring,
-                name=f"score-start-{action.action_id}", daemon=True,
-            ).start()
+        def _start_scoring():
+            ok = bridge.start(action.action_id, fps)
+            try:
+                self.score_start_finished.emit(generation, bridge, ok)
+            except RuntimeError:
+                bridge.stop()
+
+        threading.Thread(
+            target=_start_scoring,
+            name=f"score-start-{action.action_id}", daemon=True,
+        ).start()
+        return True
 
     def _on_score_start_finished(self, generation: int, bridge: ScoreBridge, ok: bool):
         if (generation != self._score_generation or bridge is not self._score_bridge
-                or self._state not in (TrainingState.TRAINING, TrainingState.RESTING,
-                                       TrainingState.PAUSED)):
+                or self._state not in (TrainingState.STARTING_CAPTURE,
+                                       TrainingState.CAPTURING, TrainingState.TRAINING,
+                                       TrainingState.RESTING, TrainingState.PAUSED)):
             bridge.stop()
             return
         if ok:
-            self._append_feedback("实时评分已启动。")
+            self._score_retry_count = 0
+            self._append_feedback(
+                "评分服务预热完成，可以开始训练。"
+                if self._state in (TrainingState.STARTING_CAPTURE,
+                                   TrainingState.CAPTURING) else
+                "实时评分已启动，起始缓存帧已送入计数器。")
+            if self._state == TrainingState.TRAINING:
+                action = self._course_runner.current_action
+                self._preview.set_training_progress(
+                    self._displayed_action_reps,
+                    action.target_reps if action else 0,
+                    "评分已就绪，正在识别动作")
         else:
             self._append_feedback("实时评分不可用，训练录制仍将继续。")
+            if (self._state == TrainingState.TRAINING
+                    and self._score_retry_count < 1):
+                self._score_retry_count += 1
+                self._score_bridge = None
+                QTimer.singleShot(1000, self._retry_score_service)
+
+    def _retry_score_service(self):
+        if (self._state == TrainingState.TRAINING
+                and self._pipeline.is_running
+                and self._score_bridge is None):
+            action = self._course_runner.current_action
+            if action is not None:
+                self._append_feedback("正在重试启动实时评分服务…")
+                self._ensure_score_service(action, self._skeleton_fps())
 
     def _on_action_completed(self, action, actual_reps, avg_score):
         action_dir = self._current_action_dir
         csv_path = self._current_action_csv
         self._stop_current_action_artifacts()
-        self._score_generation += 1
-        if self._score_bridge:
-            self._score_bridge.stop()
-            self._score_bridge = None
         summary = self._summary_for_action(action.order)
         if summary is not None:
             summary.update({
@@ -1298,11 +1384,15 @@ class TrainingPage(QWidget):
     def _on_debug_refresh(self):
         """Callback from DebugPanel when user clicks 'refresh state'."""
         bridge = self._score_bridge
-        if bridge is not None and bridge._running:
+        if bridge is not None and bridge.is_running:
             bridge.on_debug_state = self._on_debug_state_received
             bridge.request_debug_state()
+        elif bridge is not None and bridge.is_starting:
+            self._append_feedback(
+                f"评分服务正在启动，已缓存 {bridge.pending_frame_count} 帧，请稍候。")
         else:
-            self._append_feedback("评分服务未运行，无法获取调试状态")
+            detail = bridge.last_error if bridge is not None else "尚未创建评分进程"
+            self._append_feedback(f"评分服务未运行：{detail}")
 
     def _on_debug_state_received(self, debug_state: dict):
         """Receive debug state from ScoreBridge and forward to panel."""
@@ -1342,10 +1432,6 @@ class TrainingPage(QWidget):
                 self._append_feedback(
                     f"警告：真实采集帧率未达到30：彩色 {stats['rgb_fps']:.1f}，"
                     f"深度 {stats['depth_fps']:.1f}，显示 {stats['pair_fps']:.1f} 帧/秒")
-                InfoBar.warning(
-                    "相机帧率下降",
-                    "当前显示的仍是真实数据，请检查 USB 带宽、分辨率和设备负载。",
-                    duration=5000, position=InfoBarPosition.TOP_RIGHT, parent=self)
             elif healthy:
                 self._fps_warning_active = False
 

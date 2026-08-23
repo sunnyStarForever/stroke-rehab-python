@@ -2,6 +2,7 @@ import threading
 import time
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -182,6 +183,45 @@ class ScoreBridgeIntegrationTests(unittest.TestCase):
         with patch.object(bridge, "_send_command", return_value=True) as send:
             self.assertFalse(bridge.submit_skeleton(1, 123456789, joints))
         send.assert_not_called()
+
+    def test_frames_are_buffered_during_slow_startup(self):
+        bridge = ScoreBridge()
+        bridge._starting = True
+        bridge._requested_action_id = "M7"
+        bridge._cancel_start.clear()
+        joints = [[float(i + 1), float(i + 2), float(i + 3), True]
+                  for i in range(22)]
+        self.assertTrue(bridge.submit_skeleton(1, 123456789, joints))
+        self.assertEqual(bridge.pending_frame_count, 1)
+        self.assertFalse(bridge.is_running)
+
+    def test_ready_transition_flushes_buffered_frames(self):
+        bridge = ScoreBridge()
+        process = SimpleNamespace(
+            poll=lambda: None,
+            stdin=StringIO(),
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+        joints = [[float(i + 1), float(i + 2), float(i + 3), True]
+                  for i in range(22)]
+
+        def wait_and_buffer(*_args, **_kwargs):
+            self.assertTrue(bridge.submit_skeleton(3, 987654321, joints))
+            return True
+
+        with (
+            patch("rehab_engine.scoring.subprocess.Popen", return_value=process),
+            patch("rehab_engine.scoring.threading.Thread", return_value=MagicMock()),
+            patch.object(bridge._ready_event, "wait", side_effect=wait_and_buffer),
+        ):
+            self.assertTrue(bridge.start("M7", 20.0))
+
+        payloads = [line for line in process.stdin.getvalue().splitlines() if line]
+        self.assertEqual(len(payloads), 1)
+        self.assertIn('"cmd": "frame"', payloads[0])
+        self.assertEqual(bridge.pending_frame_count, 0)
+        self.assertTrue(bridge.is_running)
 
     def test_startup_stderr_is_kept_before_ready_handshake(self):
         bridge = ScoreBridge(ready_timeout_seconds=20.0)

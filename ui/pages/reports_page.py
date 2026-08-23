@@ -30,7 +30,9 @@ from qfluentwidgets import (
     TextBrowser, ListWidget, ScrollArea, InfoBar, InfoBarPosition,
 )
 from ..theme import COLORS, PAGE_STYLE, pill_style
-from rehab_engine.reporting import generate_session_report, _session_emg_summary
+from rehab_engine.reporting import (
+    REPORT_SCHEMA_VERSION, generate_session_report, _session_emg_summary,
+)
 from ..report_images import adapt_report_images
 
 
@@ -180,7 +182,19 @@ class ReportsPage(QWidget):
         # ── Report generation in background (avoids UI freeze) ──
         sd = Path(session_dir)
         rp = sd / "session_report.html"
-        need_gen = (not rp.exists() and csv_path and Path(csv_path).exists())
+        expected_version = f'name="stroke-report-version" content="{REPORT_SCHEMA_VERSION}"'
+        report_is_current = False
+        if rp.exists():
+            try:
+                report_is_current = expected_version in rp.read_text(
+                    encoding="utf-8", errors="ignore")[:4096]
+            except OSError:
+                pass
+        has_report_source = bool(
+            (csv_path and Path(csv_path).exists())
+            or (sd / "course_summary.json").exists()
+        )
+        need_gen = has_report_source and not report_is_current
 
         def _do_load():
             subtitle = ""
@@ -590,8 +604,7 @@ h1{{color:#172033;font-size:26px;}}p{{font-size:15px;line-height:1.8;color:#6670
             self, "保存报告", "training_report.html", "HTML (*.html)")
         if path:
             Path(path).write_text(self._raw_html or self._browser.toHtml(), encoding="utf-8")
-            InfoBar.success("已保存", f"报告已保存到 {path}",
-                            position=InfoBarPosition.BOTTOM_RIGHT, parent=self)
+            self._report_subtitle.setText(f"已保存：{Path(path).name}")
 
     def _open_folder(self):
         if self._session_dir and Path(self._session_dir).exists():

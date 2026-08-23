@@ -170,12 +170,7 @@ class StrokeRehabWindow(FluentWindow):
     def _open_course(self, course_id: str):
         training = self.findChild(TrainingPage)
         if training is None or not training.set_course(course_id):
-            InfoBar.warning(
-                "无法切换课程", "当前训练尚未结束，课程将在结束后生效。",
-                duration=3500,
-                position=InfoBarPosition.TOP_RIGHT,
-                parent=self,
-            )
+            self.setStatusTip("当前训练尚未结束，课程将在结束后生效。")
             return
         self._config.selected_course_id = course_id
         try:
@@ -218,12 +213,18 @@ class StrokeRehabWindow(FluentWindow):
                 "state=NORMAL" in message or "RECOVERED" in message.upper()):
             self._notification_gate.recover(level, message)
         if self._notification_gate.should_notify(level, message):
-            InfoBar.warning(
-                level, message[:120],
-                duration=3000,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-                parent=self,
+            normalized_level = level.upper()
+            factory = (
+                InfoBar.error if normalized_level == "ERROR"
+                else InfoBar.warning if normalized_level == "WARN"
+                else InfoBar.success
             )
+            factory(
+                "严重错误" if normalized_level == "ERROR"
+                else "重要警告" if normalized_level == "WARN"
+                else "操作成功",
+                message[:160], duration=5000,
+                position=InfoBarPosition.BOTTOM_RIGHT, parent=self)
 
     # ================================================================
     # Status timer

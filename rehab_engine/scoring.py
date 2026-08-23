@@ -246,6 +246,8 @@ class ScoreBridge:
         self._action_id: str = ""
         self._skeleton_fps: float = 20.0
         self._running: bool = False
+        self._starting: bool = False
+        self._requested_action_id: str = ""
         self._reader_thread: Optional[threading.Thread] = None
         self._stdout_thread: Optional[threading.Thread] = None
         self._state_lock = threading.Lock()
@@ -253,12 +255,18 @@ class ScoreBridge:
         self._cancel_start = threading.Event()
         self._ready_event = threading.Event()
         self._stderr_tail = deque(maxlen=8)
+        # The scoring process needs several seconds to import NumPy/Pandas on
+        # the board.  Keep the beginning of the movement instead of silently
+        # dropping every frame received before the ready handshake.
+        self._pending_frames = deque(maxlen=1200)
+        self._pending_frames_dropped = 0
+        self._last_error = ""
         if ready_timeout_seconds is None:
             try:
                 ready_timeout_seconds = float(
-                    os.environ.get("STROKE_SCORE_READY_TIMEOUT_SECONDS", "20"))
+                    os.environ.get("STROKE_SCORE_READY_TIMEOUT_SECONDS", "60"))
             except ValueError:
-                ready_timeout_seconds = 20.0
+                ready_timeout_seconds = 60.0
         self._ready_timeout_seconds = max(1.0, min(120.0, ready_timeout_seconds))
 
         # Callbacks
@@ -273,13 +281,21 @@ class ScoreBridge:
             self._emit_error(_invalid_action_message(action_id))
             return False
         self.stop()
-        self._cancel_start.clear()
-        self._ready_event.clear()
-        self._stderr_tail.clear()
+        with self._state_lock:
+            self._cancel_start.clear()
+            self._ready_event.clear()
+            self._stderr_tail.clear()
+            self._pending_frames.clear()
+            self._pending_frames_dropped = 0
+            self._last_error = ""
+            self._requested_action_id = normalized_action_id
+            self._starting = True
 
         engine_dir = _find_scoring_engine()
         if engine_dir is None:
             self._emit_error("Scoring engine not found (tools/scoring_engine/)")
+            with self._state_lock:
+                self._starting = False
             return False
 
         server_path = engine_dir / "score_server.py"
@@ -299,9 +315,13 @@ class ScoreBridge:
             )
         except FileNotFoundError:
             self._emit_error(f"Python not found: {sys.executable}")
+            with self._state_lock:
+                self._starting = False
             return False
         except Exception as e:
             self._emit_error(f"Failed to start score_server: {e}")
+            with self._state_lock:
+                self._starting = False
             return False
 
         with self._state_lock:
@@ -327,13 +347,26 @@ class ScoreBridge:
             self.stop()
             return False
 
-        with self._state_lock:
-            if self._cancel_start.is_set() or self._process is not proc:
-                self._terminate_process(proc)
-                return False
-            self._action_id = normalized_action_id
-            self._skeleton_fps = skeleton_fps
-            self._running = True
+        # Serialize the transition and buffered writes with live frame writes.
+        # Any frame arriving after the pending snapshot sees _running=True and
+        # waits for _io_lock, so chronological order is preserved.
+        with self._io_lock:
+            with self._state_lock:
+                if self._cancel_start.is_set() or self._process is not proc:
+                    self._starting = False
+                    self._terminate_process(proc)
+                    return False
+                self._action_id = normalized_action_id
+                self._skeleton_fps = skeleton_fps
+                self._running = True
+                self._starting = False
+                pending = list(self._pending_frames)
+                self._pending_frames.clear()
+            for frame in pending:
+                if not self._write_command_locked(proc, frame):
+                    self._emit_error("score_server write error while flushing startup frames")
+                    self.stop()
+                    return False
 
         return True
 
@@ -342,6 +375,8 @@ class ScoreBridge:
         with self._state_lock:
             self._cancel_start.set()
             self._running = False
+            self._starting = False
+            self._pending_frames.clear()
             proc = self._process
             self._process = None
         if proc:
@@ -379,8 +414,10 @@ class ScoreBridge:
         ok = self._send_command({
             "cmd": "set_action", "action": normalized_action_id, "fs": skeleton_fps})
         if ok:
-            self._action_id = normalized_action_id
-            self._skeleton_fps = skeleton_fps
+            with self._state_lock:
+                self._action_id = normalized_action_id
+                self._requested_action_id = normalized_action_id
+                self._skeleton_fps = skeleton_fps
         return ok
 
     def request_debug_state(self) -> bool:
@@ -411,6 +448,12 @@ class ScoreBridge:
             "timestamp_ns": str(timestamp_ns),
             "joints": scoring_joints,
         }
+        with self._state_lock:
+            if self._starting and not self._cancel_start.is_set():
+                if len(self._pending_frames) == self._pending_frames.maxlen:
+                    self._pending_frames_dropped += 1
+                self._pending_frames.append(msg)
+                return True
         return self._send_command(msg)
 
     def _send_command(self, data: dict) -> bool:
@@ -419,18 +462,24 @@ class ScoreBridge:
                 if not self._running or self._process is None:
                     return False
                 proc = self._process
-            try:
-                if proc.poll() is not None or not proc.stdin or not proc.stdout:
-                    return False
-                proc.stdin.write(json.dumps(data, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
+            if self._write_command_locked(proc, data):
                 return True
-            except (BrokenPipeError, OSError, ValueError) as e:
-                with self._state_lock:
-                    still_running = self._running and self._process is proc
-                if still_running:
-                    self._emit_error(f"score_server write error: {e}")
+            with self._state_lock:
+                still_running = self._running and self._process is proc
+            if still_running:
+                self._emit_error("score_server write error")
+            return False
+
+    @staticmethod
+    def _write_command_locked(proc: subprocess.Popen, data: dict) -> bool:
+        try:
+            if proc.poll() is not None or not proc.stdin or not proc.stdout:
                 return False
+            proc.stdin.write(json.dumps(data, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
 
     def _read_stdout(self, proc: subprocess.Popen) -> None:
         if not proc.stdout:
@@ -463,6 +512,8 @@ class ScoreBridge:
             unexpected = self._process is proc and not self._cancel_start.is_set()
             if self._process is proc:
                 self._running = False
+                self._starting = False
+                self._pending_frames.clear()
         if unexpected:
             self._emit_error(f"评分服务意外退出，退出码：{proc.poll()}")
 
@@ -481,8 +532,40 @@ class ScoreBridge:
                     logger.warn(f"[ScoreBridge stderr] {message}")
 
     def _emit_error(self, message: str) -> None:
+        with self._state_lock:
+            self._last_error = str(message)
         if self.on_error:
             self.on_error(message)
+
+    @property
+    def is_running(self) -> bool:
+        with self._state_lock:
+            return self._running
+
+    @property
+    def is_starting(self) -> bool:
+        with self._state_lock:
+            return self._starting
+
+    @property
+    def requested_action_id(self) -> str:
+        with self._state_lock:
+            return self._requested_action_id
+
+    @property
+    def pending_frame_count(self) -> int:
+        with self._state_lock:
+            return len(self._pending_frames)
+
+    @property
+    def pending_frames_dropped(self) -> int:
+        with self._state_lock:
+            return self._pending_frames_dropped
+
+    @property
+    def last_error(self) -> str:
+        with self._state_lock:
+            return self._last_error
 
 
 def _parse_score_result(raw: dict) -> ScoreResult:

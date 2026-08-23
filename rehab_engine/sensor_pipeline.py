@@ -52,7 +52,7 @@ from .preview import PreviewComposer, PreviewFrame
 from .recorder import (
     PairDebugRecorder, RecordingFrame, RgbDepthVideoRecorder, Skeleton3DRecorder,
 )
-from .emg import EmgManager
+from .emg import MultiEmgManager
 from .inference import (
     AdaptiveRoiTracker,
     BoundingBox2D as PythonBoundingBox,
@@ -122,7 +122,7 @@ class SensorPipeline:
         self._recorder = Skeleton3DRecorder()
         self._video_recorder = RgbDepthVideoRecorder()
         self._pair_recorder = PairDebugRecorder()
-        self._emg = EmgManager(self._config.emg)
+        self._emg = MultiEmgManager(self._config.emg)
         self._emg.set_on_status(lambda status: self._emit_status(status.message))
 
         self._recording = False
@@ -130,6 +130,7 @@ class SensorPipeline:
         self._session_dir = ""
         self._recording_options = RecordingOptions()
         self._recording_started_at = ""
+        self._last_recorded_skeleton_ts_ns = 0
         self._recording_lock = threading.Lock()
 
         self._pair_id = 0
@@ -253,7 +254,14 @@ class SensorPipeline:
         """Build a UI snapshot even when no RGB/Depth preview frames exist."""
         (status, sample_rate_hz, rms, zcr, cv, fatigue,
          envelope, state) = self._tick_emg()
+        runtime_status = self._emg.runtime_status()
+        waveform, waveform_duration = self._emg.waveform_snapshot()
+        (channel_labels, channel_rates, channel_durations,
+         channel_connected) = self._emg_waveform_metadata(
+            waveform, waveform_duration, sample_rate_hz
+        )
         return PreviewFrame(
+            seq=int(runtime_status.raw_samples),
             host_ts_ns=time.monotonic_ns(),
             emg_status=status,
             emg_sample_rate_hz=sample_rate_hz,
@@ -263,6 +271,16 @@ class SensorPipeline:
             emg_fatigue_index=fatigue,
             emg_envelope_mean=envelope,
             emg_state=state,
+            emg_waveform=[list(values) for values in waveform],
+            emg_channel_labels=list(channel_labels),
+            emg_sample_rates_hz=list(channel_rates),
+            emg_waveform_durations_seconds=list(channel_durations),
+            emg_channel_connected=list(channel_connected),
+            emg_waveform_filtered=self._emg_waveform_is_filtered(),
+            emg_plot_window_seconds=float(
+                getattr(self._config.emg, "plot_window_seconds", 20)
+            ),
+            emg_waveform_duration_seconds=waveform_duration,
         )
 
     def start_action_recording(self, action_dir: str) -> bool:
@@ -538,6 +556,7 @@ class SensorPipeline:
             self._session_dir = str(session_dir)
             self._recording_options = options
             self._recording_started_at = datetime.now().astimezone().isoformat()
+            self._last_recorded_skeleton_ts_ns = 0
             self._recording = True
             self._recording_paused = False
             self._write_recording_meta("")
@@ -558,12 +577,14 @@ class SensorPipeline:
         with self._recording_lock:
             if not self._recording or self._recording_paused: return False
             self._recording_paused = True
+            self._last_recorded_skeleton_ts_ns = 0
             self._emit_status("Recording paused"); return True
 
     def resume_recording(self):
         with self._recording_lock:
             if not self._recording or not self._recording_paused: return False
             self._recording_paused = False
+            self._last_recorded_skeleton_ts_ns = 0
             self._emit_status("Recording resumed"); return True
 
     def recording_stats(self):
@@ -620,6 +641,10 @@ class SensorPipeline:
             "saved_depth_frames": video.depth_frames,
             "recording_declared_fps": self._config.device.rgb_fps,
             "recording_actual_fps": video.write_fps,
+            "pose_interval": self._config.pose.pose_interval,
+            "enable_pose_reuse": self._config.pose.enable_pose_reuse,
+            "enable_adaptive_roi": self._config.pose.enable_adaptive_roi,
+            "detector_interval": self._config.pose.detector_interval,
             "recording_received": video.received,
             "recording_written": video.written,
             "recording_dropped": video.dropped,
@@ -1067,6 +1092,13 @@ class SensorPipeline:
              emg_cv, emg_fatigue, emg_envelope, emg_state) = self._tick_emg(
                 int(pair.get("ts", 0))
             )
+            emg_waveform, emg_waveform_duration = self._emg.waveform_snapshot()
+            (emg_channel_labels, emg_sample_rates_hz,
+             emg_waveform_durations, emg_channel_connected) = (
+                self._emg_waveform_metadata(
+                    emg_waveform, emg_waveform_duration, emg_sample_rate_hz
+                )
+            )
             depth_is_hardware = not bool(pair.get("mock"))
 
             if pair.get("mock"):
@@ -1144,7 +1176,15 @@ class SensorPipeline:
                     ))
                 if (depth_is_hardware
                         and self._recording_options.record_skeleton):
-                    self._record_skeleton(pose_3d, int(pair.get("ts", 0)))
+                    bbox_mode = "pose_reuse" if pose_ms <= 0.0 else (
+                        str(bbox[5]) if bbox and len(bbox) > 5 else "full"
+                    )
+                    self._record_skeleton(
+                        pose_3d,
+                        int(pair.get("ts", 0)),
+                        frame_id=int(pair.get("frame_id", self._pair_id)),
+                        bbox_mode=bbox_mode,
+                    )
             video_stats = self._video_recorder.stats()
             record_write_ms = video_stats.write_avg_ms
             with self._perf_lock:
@@ -1201,6 +1241,18 @@ class SensorPipeline:
                 emg_fatigue=emg_fatigue,
                 emg_envelope=emg_envelope,
                 emg_state=emg_state,
+                emg_waveform=[
+                    list(values) for values in emg_waveform
+                ],
+                emg_channel_labels=list(emg_channel_labels),
+                emg_sample_rates_hz=list(emg_sample_rates_hz),
+                emg_waveform_durations_seconds=list(emg_waveform_durations),
+                emg_channel_connected=list(emg_channel_connected),
+                emg_waveform_filtered=self._emg_waveform_is_filtered(),
+                emg_plot_window_seconds=float(
+                    getattr(self._config.emg, "plot_window_seconds", 20)
+                ),
+                emg_waveform_duration_seconds=emg_waveform_duration,
                 rgb_image=rgb_image, depth_image=depth_image,
                 depth_is_hardware=depth_is_hardware)
 
@@ -1442,16 +1494,28 @@ class SensorPipeline:
 
     @staticmethod
     def _format_emg_status(status) -> str:
+        configured = int(getattr(status, "configured_devices", 1) or 1)
+        connected = int(getattr(status, "connected_devices", 0) or 0)
+        if connected == 0 and bool(status.ble_connected):
+            connected = configured
+        ble_state = (
+            "connected" if configured > 0 and connected == configured
+            else "partial" if connected > 0
+            else "off"
+        )
         return (
             f"mode={status.mode} "
             f"profile={getattr(status, 'device_profile', 'unknown')} "
             f"features={getattr(status, 'feature_backend', 'unknown')} "
             f"rpmsg={'connected' if status.rpmsg_connected else 'off'} "
-            f"ble={'connected' if status.ble_connected else 'off'} "
+            f"ble={ble_state} devices={connected}/{configured} "
             f"{status.message}"
         ).strip()
 
-    def _record_skeleton(self, pose_3d, timestamp_ns: int = 0):
+    def _record_skeleton(
+        self, pose_3d, timestamp_ns: int = 0,
+        frame_id: Optional[int] = None, bbox_mode: str = "full",
+    ):
         ts = timestamp_ns or time.monotonic_ns(); joints = []
         for j in pose_3d:
             score = j[3] if len(j) > 3 else 1.0
@@ -1461,9 +1525,18 @@ class SensorPipeline:
             bool(joint[4]) for joint in joints
         ):
             return
+        previous_ts = self._last_recorded_skeleton_ts_ns
+        dt_seconds = (
+            (ts - previous_ts) / 1_000_000_000
+            if previous_ts > 0 and ts > previous_ts else 0.0
+        )
+        self._last_recorded_skeleton_ts_ns = ts
         self._recorder.record(
-            timestamp_ns=ts, frame_id=self._pair_id, pair_id=self._pair_id,
-            dt_seconds=0.033, bbox_mode="full" if not self._stub_mode else "mock",
+            timestamp_ns=ts,
+            frame_id=self._pair_id if frame_id is None else int(frame_id),
+            pair_id=self._pair_id,
+            dt_seconds=dt_seconds,
+            bbox_mode="mock" if self._stub_mode else str(bbox_mode or "full"),
             joints_3d=joints,
             joints_2d=self._last_rehab2d,
             raw_joints_3d=self._last_raw_j3d,
@@ -1471,6 +1544,21 @@ class SensorPipeline:
             depth_debug=self._last_depth_debug,
             ema_debug=self._last_ema_debug,
         )
+
+    def _emg_waveform_metadata(self, waveform, duration: float, sample_rate_hz: int):
+        metadata = getattr(self._emg, "waveform_metadata", None)
+        if callable(metadata):
+            return metadata()
+        count = len(waveform or ())
+        labels = tuple(f"EMG{index + 1}" for index in range(count))
+        rates = tuple(int(sample_rate_hz or 0) for _ in range(count))
+        durations = tuple(float(duration or 0.0) for _ in range(count))
+        connected = tuple(bool(self._emg.runtime_status().ble_connected) for _ in range(count))
+        return labels, rates, durations, connected
+
+    def _emg_waveform_is_filtered(self) -> bool:
+        query = getattr(self._emg, "waveform_is_filtered", None)
+        return bool(query()) if callable(query) else False
 
     def _synthetic_images(self):
         if np is None:

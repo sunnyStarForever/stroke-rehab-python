@@ -11,10 +11,10 @@ from unittest import mock
 import cv2
 import numpy as np
 
-from rehab_engine._stub import PipelineConfig
-from rehab_engine.config_loader import _load_yaml, save_pipeline_config
+from rehab_engine._stub import EmgDeviceConfig, PipelineConfig
+from rehab_engine.config_loader import _load_yaml, load_pipeline_config, save_pipeline_config
 from rehab_engine.course import Course, CourseAction, CourseRepository, CourseRunner, RunnerState
-from rehab_engine.reporting import generate_session_report
+from rehab_engine.reporting import analyze_skeleton_csv, generate_session_report
 from rehab_engine.inference import BoundingBox2D, Keypoint2D, PoseInferenceResult
 from rehab_engine.scoring import ScoreResult
 from rehab_engine.sensor_pipeline import RecordingOptions, SensorPipeline
@@ -116,6 +116,12 @@ class PipelineWorkflowTests(unittest.TestCase):
             def nearest_feature(self, *_args):
                 return self.feature
 
+            def recent_waveform(self, _max_samples=600):
+                return ((-20, -5, 10, 30),)
+
+            def waveform_snapshot(self, _max_samples=None):
+                return self.recent_waveform(), 0.004
+
         config = PipelineConfig()
         config.emg.enabled = True
         pipeline = SensorPipeline(config)
@@ -130,6 +136,9 @@ class PipelineWorkflowTests(unittest.TestCase):
         self.assertIn("ble=connected", frame.emg_status)
         self.assertEqual(frame.emg_rms, [123.0])
         self.assertEqual(frame.emg_fatigue_index, [0.25])
+        self.assertEqual(frame.emg_waveform, [[-20, -5, 10, 30]])
+        self.assertEqual(frame.emg_plot_window_seconds, 20.0)
+        self.assertEqual(frame.emg_waveform_duration_seconds, 0.004)
 
         stopped = threading.Event()
         pipeline.stop_emg_debug(lambda ok, _message: stopped.set() if ok else None)
@@ -316,6 +325,22 @@ class PipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(meta["saved_depth_frames"], 0)
             self.assertEqual(meta["saved_skeleton_frames"], 0)
 
+    def test_skeleton_recording_uses_real_cadence_and_marks_reuse(self):
+        pipeline = SensorPipeline(PipelineConfig())
+        pipeline._stub_mode = False
+        pipeline._recorder = mock.Mock()
+        joints = [(0.1, 0.2, 1.0, 0.9, True)] * 22
+        pipeline._record_skeleton(
+            joints, 1_000_000_000, frame_id=101, bbox_mode="detect")
+        pipeline._record_skeleton(
+            joints, 1_080_000_000, frame_id=104, bbox_mode="pose_reuse")
+        first, second = pipeline._recorder.record.call_args_list
+        self.assertEqual(first.kwargs["frame_id"], 101)
+        self.assertEqual(first.kwargs["dt_seconds"], 0.0)
+        self.assertEqual(second.kwargs["frame_id"], 104)
+        self.assertAlmostEqual(second.kwargs["dt_seconds"], 0.08)
+        self.assertEqual(second.kwargs["bbox_mode"], "pose_reuse")
+
     def test_session_report_is_generated_from_recording(self):
         config = PipelineConfig()
         pipeline = SensorPipeline(config)
@@ -361,6 +386,73 @@ class PipelineWorkflowTests(unittest.TestCase):
             self.assertIn("测试动作", content)
             self.assertIn("86.5", content)
             self.assertIn("查看动作报告", content)
+            self.assertIn('name="stroke-report-version" content="3"', content)
+
+    def test_skeleton_report_fps_uses_timestamps_and_keeps_roi_reuse_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "skeleton_3d_detailed.csv"
+            path.write_text(
+                "timestamp_ns,dt_seconds,00_joint_x,00_joint_y,00_joint_z\n"
+                + "".join(
+                    f"{1_000_000_000 + index * 80_000_000},0.033,1,2,3\n"
+                    for index in range(21)
+                ),
+                encoding="utf-8",
+            )
+            stats = analyze_skeleton_csv(str(path))
+            self.assertAlmostEqual(stats["estimated_fps"], 12.5, places=1)
+            self.assertAlmostEqual(stats["duration_seconds"], 1.6, places=1)
+
+    def test_session_report_contains_professional_multi_device_emg_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            action_dir = session / "actions" / "01_M1_test"
+            first = action_dir / "emg_devices" / "01_肱二头肌"
+            second = action_dir / "emg_devices" / "02_肱三头肌"
+            first.mkdir(parents=True)
+            second.mkdir(parents=True)
+            (action_dir / "emg_devices.json").write_text(json.dumps({
+                "version": 1,
+                "devices": [
+                    {"device_id": "emg-1", "placement": "肱二头肌", "ble_address": "AA:01",
+                     "directory": "emg_devices/01_肱二头肌"},
+                    {"device_id": "emg-2", "placement": "肱三头肌", "ble_address": "AA:02",
+                     "directory": "emg_devices/02_肱三头肌"},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            header = "timestamp_ns,seq,ch,rms,zcr,cv,fatigue_index,state\n"
+            first_rows = []
+            second_rows = []
+            for index in range(12):
+                timestamp = 1_000_000_000 + index * 100_000_000
+                state = "REST" if index < 2 else ("FATIGUE" if index > 9 else "SMOOTH_FLEX")
+                first_rows.append(f"{timestamp},{index},0,{20 + index * 3},0.1,0.2,0.3,{state}\n")
+                second_rows.append(f"{timestamp + 20_000_000},{index},0,{14 + index * 2},0.1,0.3,0.2,{state}\n")
+            (first / "emg_features.csv").write_text(header + "".join(first_rows), encoding="utf-8")
+            (second / "emg_features.csv").write_text(header + "".join(second_rows), encoding="utf-8")
+            raw_header = "timestamp_ns,packet_seq,sample_index,ch0,ch1,source_mode\n"
+            (first / "emg_raw.csv").write_text(
+                raw_header + "1000000000,1,0,100,,real\n1100000000,2,0,120,,real\n",
+                encoding="utf-8")
+            (second / "emg_raw.csv").write_text(
+                raw_header + "1020000000,1,0,80,,real\n1120000000,2,0,90,,real\n",
+                encoding="utf-8")
+            (session / "course_summary.json").write_text(json.dumps({
+                "course_name": "双肌群测试",
+                "actions": [{"action_id": "M1", "name_cn": "屈伸测试",
+                             "actual_reps": 5, "target_reps": 5,
+                             "action_dir": str(action_dir)}],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            report = Path(generate_session_report(str(session), str(session / "missing.csv")))
+            content = report.read_text(encoding="utf-8")
+            self.assertIn("多部位肌电概览", content)
+            self.assertIn("双通道协同分析", content)
+            self.assertIn("动作 × 部位肌电热力图", content)
+            self.assertIn("肱二头肌", content)
+            self.assertIn("肱三头肌", content)
+            self.assertIn("RMS 包络相关", content)
+            self.assertIn("<svg", content)
 
 
 class ConfigWorkflowTests(unittest.TestCase):
@@ -418,6 +510,67 @@ class ConfigWorkflowTests(unittest.TestCase):
             self.assertEqual(data["patient_age"], 61)
             self.assertEqual(data["patient_diagnosis"], "上肢康复测试")
             self.assertEqual(data["selected_course_id"], config.selected_course_id)
+
+    def test_multi_emg_config_round_trip_and_legacy_address_migration(self):
+        config = PipelineConfig()
+        config.emg.device_count = 2
+        config.emg.devices = [
+            EmgDeviceConfig("emg_1", "左前臂", "AA:BB:CC:DD:01"),
+            EmgDeviceConfig("emg_2", "右小腿", "AA:BB:CC:DD:02"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = save_pipeline_config(config, Path(tmp) / "config.json")
+            data = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(data["emg"]["device_count"], 2)
+            self.assertEqual(data["emg"]["devices"][1]["placement"], "右小腿")
+
+            root = Path(tmp) / "legacy"
+            (root / "configs").mkdir(parents=True)
+            (root / "configs" / "emg.yaml").write_text(
+                'capture_backend: "bluez"\nble_address: "AA:BB:CC:DD:99"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                "os.environ",
+                {"STROKE_USER_CONFIG": str(root / "missing-user.json")},
+                clear=False,
+            ):
+                loaded = load_pipeline_config(root)
+            self.assertEqual(loaded.emg.device_count, 1)
+            self.assertEqual(loaded.emg.devices[0].ble_address, "AA:BB:CC:DD:99")
+
+    def test_pre_filter_default_thresholds_are_migrated_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user_path = root / "config.user.json"
+            user_path.write_text(
+                json.dumps({"emg": {
+                    "noise_threshold": 15.0,
+                    "active_threshold": 800.0,
+                }}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                "os.environ", {"STROKE_USER_CONFIG": str(user_path)}, clear=False
+            ):
+                migrated = load_pipeline_config(root)
+            self.assertEqual(migrated.emg.noise_threshold, 12.0)
+            self.assertEqual(migrated.emg.active_threshold, 600.0)
+
+            user_path.write_text(
+                json.dumps({"emg": {
+                    "signal_filter_enabled": False,
+                    "noise_threshold": 15.0,
+                    "active_threshold": 800.0,
+                }}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                "os.environ", {"STROKE_USER_CONFIG": str(user_path)}, clear=False
+            ):
+                explicit = load_pipeline_config(root)
+            self.assertEqual(explicit.emg.noise_threshold, 15.0)
+            self.assertEqual(explicit.emg.active_threshold, 800.0)
 
 
 if __name__ == "__main__":
