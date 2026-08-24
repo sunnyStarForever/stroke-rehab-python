@@ -16,6 +16,7 @@ from rehab_engine.scoring import (
     ScoringCsvRecorder,
     ScoringSkeletonAdapter,
     _find_scoring_engine,
+    _find_offline_scoring_engine,
     _parse_score_result,
 )
 
@@ -52,6 +53,7 @@ class ScoreProtocolTests(unittest.TestCase):
             "count": 4,
             "completed_count": 3,
             "last_cycle": {
+                "rep_id": 3,
                 "overall_score": 88.5,
                 "dimension_scores": {
                     "amplitude_score": 81,
@@ -64,6 +66,7 @@ class ScoreProtocolTests(unittest.TestCase):
         })
         self.assertEqual(result.count, 4)
         self.assertEqual(result.completed_count, 3)
+        self.assertEqual(result.rep_id, 3)
         self.assertEqual(result.overall_score, 88.5)
         self.assertEqual(
             [result.amplitude_score, result.smoothness_score, result.trunk_score,
@@ -80,13 +83,77 @@ class ScoreProtocolTests(unittest.TestCase):
         runner.on_score_updated(ScoreResult(status="waiting", count=9, overall_score=1))
         self.assertEqual(runner.state, RunnerState.TRAINING)
         runner.on_score_updated(ScoreResult(
-            status="new_completed_cycle", count=9, overall_score=80))
+            status="new_completed_cycle", count=9, completed_count=1,
+            rep_id=1, overall_score=80))
         self.assertEqual(runner.state, RunnerState.TRAINING)
         runner.on_score_updated(ScoreResult(
-            status="new_completed_cycle", count=9, overall_score=100))
+            status="new_completed_cycle", count=9, completed_count=2,
+            rep_id=2, overall_score=100))
 
         self.assertEqual(runner.state, RunnerState.FINISHED)
         self.assertEqual(completed, [(3, 90.0)])
+
+    def test_fixed_reference_mapping_uses_raw_metrics_not_session_rank(self):
+        def parse(symmetry):
+            return _parse_score_result({
+                "status": "new_completed_cycle", "action_id": "M7",
+                "count": 2, "completed_count": 1,
+                "last_cycle": {
+                    "rep_id": 1,
+                    "overall_score": 0,
+                    "dimension_scores": {},
+                    "raw_metrics": {
+                        "amplitude_metric_rom_deg": 139.0,
+                        "smoothness_metric": 0.08,
+                        "trunk_stability_metric": 0.70,
+                        "symmetry_metric_deg": symmetry,
+                        "rhythm_metric_duration_dev": 0.05,
+                    },
+                },
+            })
+        first = parse(3.14)
+        second = parse(3.19)
+        self.assertTrue(first.score_valid)
+        self.assertGreater(first.symmetry_score, 95.0)
+        self.assertAlmostEqual(first.symmetry_score, second.symmetry_score, places=6)
+
+    def test_quality_rejected_cycle_is_not_exposed_as_zero_score(self):
+        result = _parse_score_result({
+            "status": "new_completed_cycle", "action_id": "M7",
+            "count": 2, "completed_count": 1,
+            "last_cycle": {
+                "rep_id": 1,
+                "score_valid": False,
+                "invalid_reasons": ["too_many_reused_frames"],
+                "overall_score": 0,
+                "dimension_scores": {},
+                "raw_metrics": {},
+            },
+        })
+        self.assertFalse(result.score_valid)
+        self.assertEqual(result.overall_score, 0.0)
+        self.assertEqual(result.smoothness_score, 0.0)
+
+    def test_runner_does_not_average_quality_rejected_cycle(self):
+        runner = CourseRunner()
+        runner.start_course(Course(actions=[CourseAction(action_id="M7", target_reps=3)]))
+        runner.on_score_updated(ScoreResult(
+            status="new_completed_cycle", count=1, completed_count=1,
+            rep_id=1, overall_score=0, score_valid=False))
+        self.assertEqual(runner._score_samples, 0)
+
+    def test_runner_replaces_scores_and_removes_rolled_back_cycles(self):
+        runner = CourseRunner()
+        completed = []
+        runner.on_action_completed = lambda action, reps, score: completed.append((reps, score))
+        runner.start_course(Course(actions=[CourseAction(action_id="M7", target_reps=3)]))
+        runner.on_score_updated(ScoreResult(status="new_completed_cycle", count=1, completed_count=1, rep_id=1, overall_score=80))
+        runner.on_score_updated(ScoreResult(status="new_completed_cycle", count=2, completed_count=1, rep_id=1, overall_score=60))
+        runner.on_score_updated(ScoreResult(status="new_completed_cycle", count=2, completed_count=2, rep_id=2, overall_score=100))
+        runner.on_score_updated(ScoreResult(status="no_new_cycle", count=1, completed_count=1))
+        runner.on_score_updated(ScoreResult(status="new_completed_cycle", count=2, completed_count=2, rep_id=2, overall_score=70))
+        runner.on_score_updated(ScoreResult(status="no_new_cycle", count=3, completed_count=2))
+        self.assertEqual(completed, [(3, 65.0)])
 
 
 class ActionArtifactTests(unittest.TestCase):
@@ -108,7 +175,7 @@ class ActionArtifactTests(unittest.TestCase):
                 "7", "0.100000", "0.200000", "0.300000"])
 
     def test_offline_runner_generates_real_report_from_shipped_m1_data(self):
-        engine = _find_scoring_engine()
+        engine = _find_offline_scoring_engine()
         self.assertIsNotNone(engine)
         source = engine / "data" / "processed" / "M1" / "skeleton3d.csv"
         self.assertTrue(source.exists())

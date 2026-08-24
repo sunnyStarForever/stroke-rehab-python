@@ -196,6 +196,7 @@ class CourseRunner:
         self._actual_reps: int = 0
         self._score_sum: float = 0.0
         self._score_samples: int = 0
+        self._cycle_scores: dict[int, float] = {}
         # Rest timer
         self._rest_remaining: int = 0
         self._rest_timer: Optional[Timer] = None
@@ -246,6 +247,7 @@ class CourseRunner:
             self._actual_reps = 0
             self._score_sum = 0.0
             self._score_samples = 0
+            self._cycle_scores.clear()
             self._set_state(RunnerState.TRAINING)
             self._notify_action()
             return True
@@ -259,6 +261,7 @@ class CourseRunner:
             self._actual_reps = 0
             self._score_sum = 0.0
             self._score_samples = 0
+            self._cycle_scores.clear()
             self._state_before_pause = RunnerState.IDLE
             self._set_state(RunnerState.IDLE)
 
@@ -297,14 +300,28 @@ class CourseRunner:
             if action is None:
                 return
 
-            # Realtime counting is strictly peak-based: one detected peak is
-            # one repetition. Keep course progress identical to score.count.
-            self._actual_reps = max(0, int(score.count))
+            # Keep the existing reversible count guard: decreases apply
+            # immediately, while a sudden upward jump advances one step per
+            # scorer update so an unstable peak list cannot finish a course at
+            # once.  No peak or cycle is frozen here.
+            observed_count = max(0, int(score.count))
+            if observed_count > self._actual_reps:
+                self._actual_reps += 1
+            else:
+                self._actual_reps = observed_count
 
-            # Only completed cycles carry a meaningful last_cycle score.
-            if score.status == "new_completed_cycle":
-                self._score_sum += score.overall_score
-                self._score_samples += 1
+            # Completed-cycle scores are a replaceable snapshot.  Peak
+            # re-evaluation may reduce completed_count or emit the same rep_id
+            # again; preserve that rollback behavior without double-counting.
+            completed_count = max(0, int(score.completed_count))
+            for rep_id in list(self._cycle_scores):
+                if rep_id > completed_count:
+                    self._cycle_scores.pop(rep_id, None)
+            if score.status == "new_completed_cycle" and score.score_valid:
+                rep_id = max(1, int(score.rep_id or completed_count or 1))
+                self._cycle_scores[rep_id] = float(score.overall_score)
+            self._score_sum = sum(self._cycle_scores.values())
+            self._score_samples = len(self._cycle_scores)
 
             if self._actual_reps >= action.target_reps > 0:
                 self._complete_current_action()
@@ -340,6 +357,7 @@ class CourseRunner:
         self._actual_reps = 0
         self._score_sum = 0.0
         self._score_samples = 0
+        self._cycle_scores.clear()
         self._set_state(RunnerState.TRAINING)
         self._notify_action()
 

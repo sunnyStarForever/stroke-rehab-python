@@ -126,7 +126,12 @@ def handle_command(command, analyzer, default_fs):
         if joints is None:
             raise ValueError("frame 需要 joints 字段")
         input_frame = parse_frame_data(joints)
-        result = to_primitive(analyzer.update(input_frame))
+        timestamp_ns = command.get("timestamp_ns")
+        result = to_primitive(analyzer.update(
+            input_frame,
+            timestamp_ns=int(timestamp_ns) if timestamp_ns is not None else None,
+            valid_joint_count=command.get("valid_joint_count"),
+        ))
         if not isinstance(result, dict):
             result = {"status": "ok", "result": result}
         result["ok"] = True

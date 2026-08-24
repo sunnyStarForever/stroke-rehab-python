@@ -94,7 +94,7 @@ class ScorePanel(SimpleCardWidget):
         """
         count = result.count
         self._count_label.setText(f"{count} / {self._target or '—'}")
-        if result.status != "new_completed_cycle":
+        if result.status != "new_completed_cycle" or not result.score_valid:
             return
         self._overall_label.setText(f"{result.overall_score:.1f}")
 

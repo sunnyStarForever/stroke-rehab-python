@@ -31,6 +31,7 @@ import sys
 import numpy as np
 import pandas as pd
 from scipy.signal import savgol_filter, find_peaks
+from scipy.interpolate import CubicSpline
 
 from action_segmentation_template_eval import detect_peaks_after_detrend, detrend_signal_poly, smooth_signal, fit_polynomial_baseline
 from feature_extractor import *
@@ -155,16 +156,122 @@ def rms(x):
     return float(np.sqrt(np.nanmean(x ** 2)))
 
 
-def compute_smoothness_metric(signal):
-    signal = np.asarray(signal, dtype=float)
+def _phase_resample(signal, timestamps_ns=None, points=51):
+    """Interpolate a cycle onto a fixed 0..100% phase grid."""
+    values = np.asarray(signal, dtype=float)
+    if timestamps_ns is None:
+        source = np.arange(len(values), dtype=float)
+    else:
+        source = np.asarray(timestamps_ns, dtype=float)
+        if len(source) != len(values):
+            return None
+        source = (source - source[0]) / 1e9
 
-    if len(signal) < 5:
+    finite = np.isfinite(values) & np.isfinite(source)
+    if np.count_nonzero(finite) < 7:
+        return None
+    source = source[finite]
+    values = values[finite]
+    source, unique_index = np.unique(source, return_index=True)
+    values = values[unique_index]
+    if len(source) < 7 or source[-1] <= source[0]:
+        return None
+    phase = (source - source[0]) / (source[-1] - source[0])
+    target_phase = np.linspace(0.0, 1.0, points)
+    if len(phase) >= 4:
+        resampled = CubicSpline(phase, values, bc_type="natural")(target_phase)
+    else:
+        resampled = np.interp(target_phase, phase, values)
+    window = min(9, points if points % 2 else points - 1)
+    if window >= 5:
+        resampled = savgol_filter(resampled, window, 3, mode="interp")
+    return np.asarray(resampled, dtype=float)
+
+
+def compute_smoothness_metric(signal, timestamps_ns=None):
+    """Cadence-independent log normalized jerk (lower is better)."""
+    phase_signal = _phase_resample(signal, timestamps_ns=timestamps_ns)
+    if phase_signal is None:
         return np.nan
+    movement_range = float(np.ptp(phase_signal))
+    if movement_range < 1e-6:
+        return np.nan
+    phase_step = 1.0 / max(1, len(phase_signal) - 1)
+    jerk = np.diff(phase_signal, n=3) / (phase_step ** 3)
+    normalized_jerk = rms(jerk) / movement_range
+    return float(np.log1p(max(0.0, normalized_jerk)))
 
-    vel = np.diff(signal, n=1)
-    jerk = np.diff(signal, n=3)
 
-    return rms(jerk) / (rms(vel) + 1e-8)
+def compute_trunk_stability_metric(seg_angles, timestamps_ns=None):
+    """Robust trunk deviation from the cycle's initial neutral posture."""
+    sagittal = _phase_resample(
+        seg_angles["trunk_sagittal_lean"].to_numpy(dtype=float), timestamps_ns)
+    frontal = _phase_resample(
+        seg_angles["trunk_frontal_lean"].to_numpy(dtype=float), timestamps_ns)
+    if sagittal is None or frontal is None:
+        return np.nan
+    neutral_count = max(3, int(round(0.15 * len(sagittal))))
+    sagittal -= float(np.nanmedian(sagittal[:neutral_count]))
+    frontal -= float(np.nanmedian(frontal[:neutral_count]))
+    deviation = np.sqrt(sagittal ** 2 + frontal ** 2)
+    return float(np.nanpercentile(deviation, 90))
+
+
+def assess_cycle_quality(seq, primary_signal, timestamps_ns=None,
+                         valid_joint_counts=None):
+    """Return validity without converting unusable cycles into zero scores."""
+    reasons = []
+    diagnostics = {}
+    seq = np.asarray(seq, dtype=float)
+    finite_ratio = float(np.count_nonzero(np.isfinite(seq)) / max(1, seq.size))
+    diagnostics["finite_joint_coordinate_ratio"] = finite_ratio
+    if finite_ratio < 0.90:
+        reasons.append("invalid_joint_ratio")
+    if valid_joint_counts is not None:
+        counts = np.asarray(valid_joint_counts, dtype=float)
+        valid_joint_ratio = float(np.nanmedian(counts) / 22.0)
+        diagnostics["median_valid_joint_ratio"] = valid_joint_ratio
+        if valid_joint_ratio < 0.70:
+            reasons.append("invalid_joint_ratio")
+    if len(primary_signal) < 8 or np.count_nonzero(np.isfinite(primary_signal)) < 7:
+        reasons.append("insufficient_frames")
+    amplitude = float(np.nanmax(primary_signal) - np.nanmin(primary_signal))
+    diagnostics["primary_rom_deg"] = amplitude
+    if not np.isfinite(amplitude) or amplitude < 0.5:
+        reasons.append("rom_too_low")
+
+    if len(seq) > 1 and seq.shape[1] > 0:
+        frame_delta = np.nanmax(np.abs(np.diff(seq, axis=0)), axis=(1, 2))
+        repeated_ratio = float(np.mean(frame_delta < 1e-8))
+    else:
+        repeated_ratio = 0.0
+    diagnostics["repeated_frame_ratio"] = repeated_ratio
+    if repeated_ratio > 0.65:
+        reasons.append("too_many_reused_frames")
+
+    if timestamps_ns is not None:
+        ts = np.asarray(timestamps_ns, dtype=float)
+        dt = np.diff(ts) / 1e9
+        positive = dt[np.isfinite(dt) & (dt > 0)]
+        if len(positive) < max(3, len(dt) // 2):
+            reasons.append("invalid_timestamps")
+        else:
+            median_dt = float(np.median(positive))
+            diagnostics["median_dt_sec"] = median_dt
+            diagnostics["dt_p95_over_median"] = float(
+                np.percentile(positive, 95) / max(median_dt, 1e-9))
+            if diagnostics["dt_p95_over_median"] > 4.0:
+                reasons.append("irregular_timestamps")
+
+    phase_signal = _phase_resample(primary_signal, timestamps_ns)
+    if phase_signal is None:
+        reasons.append("cannot_resample")
+    else:
+        max_jump = float(np.nanmax(np.abs(np.diff(phase_signal))))
+        diagnostics["max_phase_angle_jump_deg"] = max_jump
+        if max_jump > 45.0:
+            reasons.append("impossible_angle_jump")
+    return not reasons, reasons, diagnostics
 
 
 def score_higher_better(value, history_values):
@@ -206,6 +313,9 @@ def compute_cycle_raw_metrics(
     segment,
     action_id,
     previous_durations=None,
+    timestamps_ns=None,
+    sequence=None,
+    valid_joint_counts=None,
 ):
     primary_angle = get_primary_angle(action_id)
 
@@ -213,6 +323,16 @@ def compute_cycle_raw_metrics(
     end = int(segment["end"])
 
     seg_angles = angles_df.iloc[start:end + 1].copy()
+    seg_timestamps = None
+    if timestamps_ns is not None:
+        seg_timestamps = np.asarray(timestamps_ns)[start:end + 1]
+    seg_sequence = (
+        np.asarray(sequence)[start:end + 1]
+        if sequence is not None else np.empty((len(seg_angles), 0, 3))
+    )
+    seg_valid_joint_counts = None
+    if valid_joint_counts is not None:
+        seg_valid_joint_counts = np.asarray(valid_joint_counts)[start:end + 1]
 
     if len(seg_angles) < 5:
         return None
@@ -223,12 +343,10 @@ def compute_cycle_raw_metrics(
     primary_signal = seg_angles[primary_angle].to_numpy(dtype=float)
 
     amplitude_metric = float(np.nanmax(primary_signal) - np.nanmin(primary_signal))
-    smoothness_metric = compute_smoothness_metric(primary_signal)
-
-    trunk_metric = float(
-        np.nanstd(seg_angles["trunk_sagittal_lean"].to_numpy(dtype=float))
-        + np.nanstd(seg_angles["trunk_frontal_lean"].to_numpy(dtype=float))
-    )
+    smoothness_metric = compute_smoothness_metric(primary_signal, seg_timestamps)
+    trunk_metric = compute_trunk_stability_metric(seg_angles, seg_timestamps)
+    quality_valid, quality_reasons, quality_diagnostics = assess_cycle_quality(
+        seg_sequence, primary_signal, seg_timestamps, seg_valid_joint_counts)
 
     is_upper = action_id in ["M7", "M8", "M9", "M10"]
 
@@ -272,6 +390,9 @@ def compute_cycle_raw_metrics(
         "symmetry_metric_deg": symmetry_metric,
         "duration_frames": duration_frames,
         "rhythm_metric_duration_dev": rhythm_metric,
+        "quality_valid": bool(quality_valid),
+        "quality_reasons": quality_reasons,
+        "quality_diagnostics": quality_diagnostics,
     }
 
 
@@ -485,6 +606,8 @@ class RealtimeJointActionScorer:
         self._movement_started = False
 
         self.frames = []
+        self.timestamps_ns = []
+        self.valid_joint_counts = []
         self.accepted_peaks = []
         self.accepted_centers = []
         self.completed_segments = []
@@ -510,6 +633,8 @@ class RealtimeJointActionScorer:
 
     def reset(self):
         self.frames = []
+        self.timestamps_ns = []
+        self.valid_joint_counts = []
         self.accepted_peaks = []
         self.accepted_centers = []
         self.completed_segments = []
@@ -647,6 +772,8 @@ class RealtimeJointActionScorer:
     def _trim_to_onset(self, onset: int):
         """Discard frames before `onset` and reset peak-detection state."""
         self.frames = self.frames[onset:]
+        self.timestamps_ns = self.timestamps_ns[onset:]
+        self.valid_joint_counts = self.valid_joint_counts[onset:]
         self.accepted_peaks.clear()
         self.accepted_centers.clear()
         self.completed_segments.clear()
@@ -717,6 +844,9 @@ class RealtimeJointActionScorer:
             segment=segment,
             action_id=self.action_id,
             previous_durations=previous_durations,
+            timestamps_ns=self.timestamps_ns,
+            sequence=seq,
+            valid_joint_counts=self.valid_joint_counts,
         )
 
         if raw_metrics is None:
@@ -749,11 +879,13 @@ class RealtimeJointActionScorer:
             },
 
             "raw_metrics": raw_metrics,
+            "score_valid": bool(raw_metrics.get("quality_valid", True)),
+            "invalid_reasons": list(raw_metrics.get("quality_reasons", [])),
         }
 
         return output
 
-    def update(self, frame):
+    def update(self, frame, timestamp_ns=None, valid_joint_count=None):
         """
         输入一帧关节数据。
 
@@ -769,6 +901,11 @@ class RealtimeJointActionScorer:
 
         arr = frame_to_array(frame)
         self.frames.append(arr)
+        if timestamp_ns is None:
+            timestamp_ns = int(round((len(self.timestamps_ns) / max(self.fs, 1e-6)) * 1e9))
+        self.timestamps_ns.append(int(timestamp_ns))
+        self.valid_joint_counts.append(
+            22 if valid_joint_count is None else int(valid_joint_count))
 
         if self.max_buffer_frames is not None and len(self.frames) > self.max_buffer_frames:
             raise NotImplementedError(

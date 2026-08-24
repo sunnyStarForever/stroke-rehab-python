@@ -32,12 +32,14 @@ class ScoreResult:
     status: str = ""
     count: int = 0
     completed_count: int = 0
+    rep_id: int = 0
     overall_score: float = 0.0
     amplitude_score: float = 0.0
     smoothness_score: float = 0.0
     trunk_score: float = 0.0
     symmetry_score: float = 0.0
     rhythm_score: float = 0.0
+    score_valid: bool = True
 
 
 @dataclass
@@ -56,7 +58,7 @@ class DebugState:
 
 
 def _find_scoring_engine() -> Optional[Path]:
-    """Locate tools/scoring_engine/ relative to project root."""
+    """Locate the Python-version real-time scoring engine."""
     python_root = Path(__file__).resolve().parent.parent
     repo_root = python_root.parent
     configured_root = Path(os.environ.get("STROKE_REHAB_ROOT", "")).expanduser()
@@ -69,6 +71,24 @@ def _find_scoring_engine() -> Optional[Path]:
         configured_root / "stroke-rehab" / "tools" / "scoring_engine",
     ]:
         if (base / "score_server.py").exists():
+            return base.resolve()
+    return None
+
+
+def _find_offline_scoring_engine() -> Optional[Path]:
+    """Locate a complete engine with offline templates and report assets."""
+    python_root = Path(__file__).resolve().parent.parent
+    repo_root = python_root.parent
+    configured_root = Path(os.environ.get("STROKE_REHAB_ROOT", "")).expanduser()
+    for base in [
+        repo_root / "tools" / "scoring_engine",
+        repo_root / "stroke-rehab" / "tools" / "scoring_engine",
+        configured_root / "tools" / "scoring_engine",
+        configured_root / "stroke-rehab" / "tools" / "scoring_engine",
+        python_root / "tools" / "scoring_engine",
+    ]:
+        if ((base / "offline_report_cli.py").exists()
+                and (base / "data").is_dir()):
             return base.resolve()
     return None
 
@@ -471,6 +491,7 @@ class ScoreBridge:
             "cmd": "frame",
             "frame_index": frame_index,
             "timestamp_ns": str(timestamp_ns),
+            "valid_joint_count": ScoringSkeletonAdapter.valid_joint_count(joints),
             "joints": scoring_joints,
         }
         with self._state_lock:
@@ -593,21 +614,105 @@ class ScoreBridge:
             return self._last_error
 
 
+def _load_fixed_score_reference() -> dict:
+    path = Path(__file__).resolve().parent.parent / "configs" / "scoring_reference.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        logger.warn(f"固定评分参考配置读取失败：{exc}")
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+_FIXED_SCORE_REFERENCE = _load_fixed_score_reference()
+
+
+def _piecewise_higher(value: float, anchors: list) -> float:
+    """Map a higher-is-better metric to 0..100 using fixed anchors."""
+    hard_low, acceptable, excellent = (float(item) for item in anchors)
+    if value <= hard_low:
+        return 0.0
+    if value < acceptable:
+        return 60.0 * (value - hard_low) / max(1e-9, acceptable - hard_low)
+    if value < excellent:
+        return 60.0 + 40.0 * (value - acceptable) / max(1e-9, excellent - acceptable)
+    return 100.0
+
+
+def _piecewise_lower(value: float, anchors: list) -> float:
+    """Map a lower-is-better metric to 0..100 using fixed anchors."""
+    excellent, acceptable, upper_limit = (float(item) for item in anchors)
+    if value <= excellent:
+        return 100.0
+    if value < acceptable:
+        return 100.0 - 40.0 * (value - excellent) / max(1e-9, acceptable - excellent)
+    if value < upper_limit:
+        return 60.0 - 60.0 * (value - acceptable) / max(1e-9, upper_limit - acceptable)
+    return 0.0
+
+
+def _fixed_dimension_scores(action_id: str, cycle: dict) -> Optional[dict]:
+    if cycle.get("score_valid") is False:
+        return None
+    actions = _FIXED_SCORE_REFERENCE.get("actions", {})
+    reference = actions.get(str(action_id).upper()) if isinstance(actions, dict) else None
+    raw_metrics = cycle.get("raw_metrics", {}) if isinstance(cycle, dict) else {}
+    if not isinstance(reference, dict) or not isinstance(raw_metrics, dict):
+        return None
+    metric_names = {
+        "amplitude_score": ("amplitude_metric_rom_deg", "amplitude", True),
+        "smoothness_score": ("smoothness_metric", "smoothness", False),
+        "trunk_score": ("trunk_stability_metric", "trunk", False),
+        "symmetry_score": ("symmetry_metric_deg", "symmetry", False),
+        "rhythm_score": ("rhythm_metric_duration_dev", "rhythm", False),
+    }
+    scores = {}
+    for score_name, (metric_name, reference_name, higher_better) in metric_names.items():
+        try:
+            value = float(raw_metrics[metric_name])
+            anchors = reference[reference_name]
+            if not math.isfinite(value) or not isinstance(anchors, list) or len(anchors) != 3:
+                return None
+            score = (_piecewise_higher(value, anchors) if higher_better
+                     else _piecewise_lower(value, anchors))
+        except (KeyError, TypeError, ValueError):
+            return None
+        scores[score_name] = max(0.0, min(100.0, float(score)))
+    weights = _FIXED_SCORE_REFERENCE.get("weights", {})
+    scores["overall_score"] = sum(
+        scores[name] * float(weights.get(name, 0.0))
+        for name in metric_names
+    )
+    return scores
+
+
 def _parse_score_result(raw: dict) -> ScoreResult:
     """Parse the JSON response from score_server into a ScoreResult."""
     cycle = raw.get("last_cycle") if isinstance(raw.get("last_cycle"), dict) else {}
     dimensions = cycle.get("dimension_scores", {}) if isinstance(cycle, dict) else {}
     scores = raw.get("scores", raw)
+    cycle_valid = bool(cycle) and cycle.get("score_valid", True) is not False
+    fixed = _fixed_dimension_scores(raw.get("action_id", ""), cycle) if cycle_valid else None
+    if fixed:
+        dimensions = fixed
+        cycle = dict(cycle)
+        cycle["overall_score"] = fixed["overall_score"]
+    elif not cycle_valid:
+        dimensions = {}
+        cycle = dict(cycle)
+        cycle["overall_score"] = 0.0
     return ScoreResult(
         status=raw.get("status", ""),
         count=raw.get("count", 0),
         completed_count=raw.get("completed_count", raw.get("completedCount", 0)),
+        rep_id=int(cycle.get("rep_id", 0) or 0),
         overall_score=float(cycle.get("overall_score", scores.get("overall_score", scores.get("overallScore", 0.0)))),
-        amplitude_score=float(dimensions.get("amplitude_score", scores.get("amplitude_score", scores.get("amplitudeScore", 0.0)))),
-        smoothness_score=float(dimensions.get("smoothness_score", scores.get("smoothness_score", scores.get("smoothnessScore", 0.0)))),
-        trunk_score=float(dimensions.get("trunk_score", scores.get("trunk_score", scores.get("trunkScore", 0.0)))),
-        symmetry_score=float(dimensions.get("symmetry_score", scores.get("symmetry_score", scores.get("symmetryScore", 0.0)))),
-        rhythm_score=float(dimensions.get("rhythm_score", scores.get("rhythm_score", scores.get("rhythmScore", 0.0)))),
+        amplitude_score=float(dimensions.get("amplitude_score", 0.0 if not cycle_valid else scores.get("amplitude_score", scores.get("amplitudeScore", 0.0)))),
+        smoothness_score=float(dimensions.get("smoothness_score", 0.0 if not cycle_valid else scores.get("smoothness_score", scores.get("smoothnessScore", 0.0)))),
+        trunk_score=float(dimensions.get("trunk_score", 0.0 if not cycle_valid else scores.get("trunk_score", scores.get("trunkScore", 0.0)))),
+        symmetry_score=float(dimensions.get("symmetry_score", 0.0 if not cycle_valid else scores.get("symmetry_score", scores.get("symmetryScore", 0.0)))),
+        rhythm_score=float(dimensions.get("rhythm_score", 0.0 if not cycle_valid else scores.get("rhythm_score", scores.get("rhythmScore", 0.0)))),
+        score_valid=bool(fixed) or cycle_valid,
     )
 
 
@@ -635,7 +740,7 @@ class OfflineReportRunner:
         if normalized_action_id is None:
             self._emit_error(_invalid_action_message(action_id))
             return False
-        engine_dir = _find_scoring_engine()
+        engine_dir = _find_offline_scoring_engine()
         if engine_dir is None:
             self._emit_error("Scoring engine not found")
             return False
