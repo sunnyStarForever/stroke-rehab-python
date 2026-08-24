@@ -259,6 +259,12 @@ def load_pipeline_config(
     config.emg.plot_max_points = max(
         200, min(4000, int(getattr(config.emg, "plot_max_points", 1200)))
     )
+    config.emg.ui_snapshot_hz = max(
+        1.0, min(10.0, float(getattr(config.emg, "ui_snapshot_hz", 4.0)))
+    )
+    config.emg.worker_cpu = int(getattr(config.emg, "worker_cpu", 0))
+    if config.emg.worker_cpu != 0:
+        raise ValueError("EMG BlueZ worker must use CPU0 on this board")
     config.emg.ble_multi_connect_delay_ms = max(
         0,
         min(
@@ -345,6 +351,15 @@ def load_pipeline_config(
         config.pose.pose_ncnn_threads = 2
         config.pose.inference_cpu_affinity = (2, 3)
         config.pose.strict_inference_affinity = True
+
+    # Older settings files persisted max_pair_queue=2.  That value overrides
+    # device.yaml and is too small for a six-frame depth-reuse cadence.  Keep a
+    # small burst margin even though 2D inference now runs on its own worker.
+    config.pose.pose_interval = max(1, int(config.pose.pose_interval))
+    config.pose.max_pair_queue = max(
+        config.pose.pose_interval + 2,
+        int(config.pose.max_pair_queue),
+    )
 
     return config
 

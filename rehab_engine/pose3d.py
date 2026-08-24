@@ -271,19 +271,33 @@ class DepthSampler:
         roi: Optional[Tuple[int, int, int, int]],
     ) -> float:
         height, width = depth.shape
-        values = []
+        sampled = depth[0:height:16, 0:width:16]
+        sample_y, sample_x = np.indices(sampled.shape)
+        sample_y *= 16
+        sample_x *= 16
         rx, ry, rw, rh = roi or (0, 0, 0, 0)
-        for y in range(0, height, 16):
-            for x in range(0, width, 16):
-                if rw > 0 and rh > 0:
-                    if rx <= x < rx + rw and ry <= y < ry + rh:
-                        continue
-                elif not (x < width // 6 or x > width * 5 // 6 or y < height // 5):
-                    continue
-                value = self._raw_to_mm(int(depth[y, x]), unit_to_meter)
-                if self.options.min_depth_mm <= value <= self.options.max_depth_mm:
-                    values.append(value)
-        return float(_upper_median(values)) if len(values) >= 10 else 0.0
+        if rw > 0 and rh > 0:
+            region = ~(
+                (sample_x >= rx) & (sample_x < rx + rw)
+                & (sample_y >= ry) & (sample_y < ry + rh)
+            )
+        else:
+            region = (
+                (sample_x < width // 6)
+                | (sample_x > width * 5 // 6)
+                | (sample_y < height // 5)
+            )
+        millimeters = np.rint(
+            sampled.astype(np.float32)
+            * np.float32(unit_to_meter * 1000.0)
+        ).astype(np.int32)
+        valid = region & (millimeters >= self.options.min_depth_mm) \
+            & (millimeters <= self.options.max_depth_mm)
+        values = millimeters[valid]
+        if values.size < 10:
+            return 0.0
+        middle = values.size // 2
+        return float(np.partition(values, middle)[middle])
 
     def _radius(self, name: str) -> int:
         if name in ("waist", "chest", "spine", "neck") or "hip" in name:

@@ -86,11 +86,17 @@ class ScorePanel(SimpleCardWidget):
         self._count_label.setText(f"0 / {self._target or '—'}")
 
     def set_score(self, result: ScoreResult):
-        """Update all score displays from a ScoreResult."""
+        """Update count continuously and scores only for a completed cycle.
+
+        The scorer emits ``waiting``/``no_new_cycle`` for every intermediate
+        skeleton frame.  Those messages intentionally contain no score and
+        must not erase the most recently completed movement's quality values.
+        """
         count = result.count
         self._count_label.setText(f"{count} / {self._target or '—'}")
-        self._overall_label.setText(
-            f"{result.overall_score:.1f}" if result.overall_score > 0 else "—")
+        if result.status != "new_completed_cycle":
+            return
+        self._overall_label.setText(f"{result.overall_score:.1f}")
 
         for key, attr in [
             ("amplitude", result.amplitude_score),
@@ -100,8 +106,7 @@ class ScorePanel(SimpleCardWidget):
             ("rhythm", result.rhythm_score),
         ]:
             if key in self._scores:
-                self._scores[key].setText(
-                    f"{attr:.1f}" if attr > 0 else "—")
+                self._scores[key].setText(f"{attr:.1f}")
                 self._bars[key].setValue(max(0, min(100, int(attr))))
 
     def set_display_count(self, count: int):

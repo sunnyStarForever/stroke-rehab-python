@@ -30,9 +30,13 @@ print("  PreviewWidget: OK")
 from ui.widgets.score_panel import ScorePanel
 from rehab_engine.scoring import ScoreResult
 sp = ScorePanel()
-sp.set_score(ScoreResult(overall_score=85.5, amplitude_score=90.0,
+sp.set_score(ScoreResult(status="new_completed_cycle",
+                       overall_score=85.5, amplitude_score=90.0,
                        smoothness_score=80.0, trunk_score=88.0,
                        symmetry_score=75.0, rhythm_score=82.0))
+sp.set_score(ScoreResult(status="no_new_cycle", count=1))
+assert sp._overall_label.text() == "85.5"
+assert sp._scores["amplitude"].text() == "90.0"
 print("  ScorePanel: OK")
 
 from ui.widgets.emg_panel import EmgPanel

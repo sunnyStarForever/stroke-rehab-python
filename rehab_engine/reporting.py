@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 
-REPORT_SCHEMA_VERSION = 3
+REPORT_SCHEMA_VERSION = 4
 
 
 def _read_session_meta(session_dir: Path) -> Dict:
@@ -674,9 +674,12 @@ def generate_session_report(session_dir: str, csv_path: str) -> str:
         actual = int(action.get("actual_reps", 0) or 0)
         target = int(action.get("target_reps", 0) or 0)
         average = float(action.get("average_score", 0) or 0)
-        report_path = Path(str(action.get("report_path") or ""))
+        raw_report_path = str(action.get("report_path") or "").strip()
         report_link = "—"
-        if report_path.is_file():
+        if raw_report_path:
+            report_path = Path(raw_report_path)
+            if not report_path.is_absolute():
+                report_path = session / report_path
             report_link = (
                 f'<a href="{html.escape(report_path.resolve().as_uri())}">查看动作报告</a>')
         action_rows.append(

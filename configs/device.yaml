@@ -24,7 +24,8 @@ pose:
   pose_ncnn_threads: 2
   inference_cpu_affinity: [2, 3]
   strict_inference_affinity: true
-  sync_or_ui_cpu: 0
+  # Scheme B: depth registration and per-frame 3D lifting run on the first big core.
+  sync_or_ui_cpu: 2
   detector_cpu: 2
   pose_cpu: 3
   onnx_execution_provider: "auto"
@@ -34,6 +35,7 @@ pose:
   detector_conf_threshold: 0.35
   detector_nms_threshold: 0.45
   min_score: 0.15
+  max_pair_queue: 8
   pose_interval: 6
 
 depth_sampler:

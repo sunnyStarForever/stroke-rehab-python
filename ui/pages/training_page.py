@@ -141,6 +141,7 @@ class TrainingPage(QWidget):
         self._current_action_csv = ""
         self._action_summaries = []
         self._offline_report_runners = {}
+        self._pending_session_report = None
         self._feedback_history = deque(maxlen=200)
         self._debug_dialog = None
 
@@ -996,7 +997,23 @@ class TrainingPage(QWidget):
     def _on_open_report(self):
         if self._session_dir:
             csv_path = str(Path(self._session_dir) / "skeleton_3d.csv")
-            self.report_requested.emit(self._session_dir, csv_path)
+            self._request_session_report(self._session_dir, csv_path)
+
+    def _request_session_report(self, session_dir: str, csv_path: str):
+        """Generate the overview only after all action reports have settled."""
+        if self._offline_report_runners:
+            self._pending_session_report = (session_dir, csv_path)
+            self._append_feedback("正在等待动作离线报告完成，再生成全览报告。")
+            return
+        self._pending_session_report = None
+        self.report_requested.emit(session_dir, csv_path)
+
+    def _flush_pending_session_report(self):
+        if self._offline_report_runners or not self._pending_session_report:
+            return
+        session_dir, csv_path = self._pending_session_report
+        self._pending_session_report = None
+        self.report_requested.emit(session_dir, csv_path)
 
     def _should_generate_report_on_stop(self) -> bool:
         if not self._session_dir:
@@ -1062,7 +1079,7 @@ class TrainingPage(QWidget):
             csv_path = str(Path(self._session_dir) / "skeleton_3d.csv")
             # Signal emission is cheap and remains on the Qt thread. The report
             # page performs file work in its own worker and returns via signal.
-            self.report_requested.emit(self._session_dir, csv_path)
+            self._request_session_report(self._session_dir, csv_path)
 
         if self._shutdown_requested:
             self.shutdown_ready.emit()
@@ -1290,6 +1307,8 @@ class TrainingPage(QWidget):
                 self._append_feedback(f"动作 {action.action_id} 已完成，正在生成离线报告。")
             else:
                 self._offline_report_runners.pop(action.order, None)
+                if summary is not None:
+                    summary["report_path"] = ""
         self._write_course_summary(False)
 
     def _on_offline_report_ready(self, order: int, html_path: str):
@@ -1299,10 +1318,16 @@ class TrainingPage(QWidget):
             summary["report_path"] = html_path
         self._write_course_summary(self._state == TrainingState.FINISHED)
         self._append_feedback(f"离线动作报告已生成：{html_path}")
+        self._flush_pending_session_report()
 
     def _on_offline_report_failed(self, order: int, message: str):
         self._offline_report_runners.pop(order, None)
+        summary = self._summary_for_action(order)
+        if summary is not None:
+            summary["report_path"] = ""
+        self._write_course_summary(self._state == TrainingState.FINISHED)
         self._append_feedback(f"动作离线报告失败：{message}")
+        self._flush_pending_session_report()
 
     def _summary_for_action(self, order: int):
         index = int(order) - 1

@@ -1,6 +1,57 @@
 {
   "courses": [
     {
+      "course_id": "demo_m7_single_action",
+      "course_name": "M7站立肩外展测试",
+      "category": "upper_limb",
+      "difficulty": 1,
+      "estimated_minutes": 2,
+      "description": "面向现场实物流程演示的单动作课程，仅包含M7站立肩外展，可快速完成采集、实时评分和报告生成全流程",
+      "actions": [
+        {"order": 1, "action_id": "M7", "movement_id": "m07", "name_cn": "站立肩外展", "target_reps": 6, "rest_sec_after": 0}
+      ]
+    },
+    {
+      "course_id": "upper_limb_shoulder_warmup_light",
+      "course_name": "肩部轻量热身训练",
+      "category": "upper_limb",
+      "difficulty": 1,
+      "estimated_minutes": 7,
+      "description": "以肩外展、肩伸展和肩内外旋组成的轻量上肢热身课程",
+      "actions": [
+        {"order": 1, "action_id": "M7", "movement_id": "m07", "name_cn": "站立肩外展", "target_reps": 6, "rest_sec_after": 20},
+        {"order": 2, "action_id": "M8", "movement_id": "m08", "name_cn": "站立肩伸展", "target_reps": 6, "rest_sec_after": 20},
+        {"order": 3, "action_id": "M9", "movement_id": "m09", "name_cn": "站立肩内外旋", "target_reps": 6, "rest_sec_after": 0}
+      ]
+    },
+    {
+      "course_id": "lower_limb_strength_stability",
+      "course_name": "下肢力量与稳定训练",
+      "category": "lower_limb",
+      "difficulty": 2,
+      "estimated_minutes": 9,
+      "description": "结合坐站转换、主动直腿抬高和前后弓步，提升下肢力量与站立稳定性",
+      "actions": [
+        {"order": 1, "action_id": "M5", "movement_id": "m05", "name_cn": "坐站转换", "target_reps": 6, "rest_sec_after": 25},
+        {"order": 2, "action_id": "M6", "movement_id": "m06", "name_cn": "站立主动直腿抬高", "target_reps": 6, "side_mode": "left_right", "rest_sec_after": 30},
+        {"order": 3, "action_id": "M3", "movement_id": "m03", "name_cn": "前后弓步", "target_reps": 5, "rest_sec_after": 0}
+      ]
+    },
+    {
+      "course_id": "whole_body_basic_coordination",
+      "course_name": "全身基础协同训练",
+      "category": "whole_body",
+      "difficulty": 2,
+      "estimated_minutes": 11,
+      "description": "由坐站、肩外展、跨栏步和肩胛平面上举组成，兼顾上下肢活动与全身协调",
+      "actions": [
+        {"order": 1, "action_id": "M5", "movement_id": "m05", "name_cn": "坐站转换", "target_reps": 6, "rest_sec_after": 25},
+        {"order": 2, "action_id": "M7", "movement_id": "m07", "name_cn": "站立肩外展", "target_reps": 6, "rest_sec_after": 25},
+        {"order": 3, "action_id": "M2", "movement_id": "m02", "name_cn": "跨栏步", "target_reps": 5, "side_mode": "left_right", "rest_sec_after": 30},
+        {"order": 4, "action_id": "M10", "movement_id": "m10", "name_cn": "肩胛平面上举", "target_reps": 6, "rest_sec_after": 0}
+      ]
+    },
+    {
       "course_id": "upper_limb_shoulder_rom_basic",
       "course_name": "上肢肩关节活动度基础训练",
       "category": "upper_limb",

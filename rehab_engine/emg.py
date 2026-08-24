@@ -1079,6 +1079,10 @@ class BleGattCapture:
 
     def _thread_main(self) -> None:
         try:
+            if hasattr(os, "sched_setaffinity"):
+                os.sched_setaffinity(
+                    0, {int(getattr(self._config, "worker_cpu", 0))}
+                )
             asyncio.run(self._run())
         except Exception as exc:
             self.command_errors += 1
@@ -1781,6 +1785,36 @@ class EmgManager:
             duration_seconds,
         )
 
+    def waveform_duration_seconds(self) -> float:
+        """Return the retained waveform duration without copying its samples."""
+        channel_count = max(
+            1, min(2, int(getattr(self._config, "channel_count", 1)))
+        )
+        with self._lock:
+            waveform_buffers = (
+                self._filtered_waveform
+                if self._show_filtered_waveform()
+                else self._raw_waveform
+            )
+            starts = [
+                channel[0][0] for channel in waveform_buffers[:channel_count]
+                if channel
+            ]
+            ends = [
+                channel[-1][0] for channel in waveform_buffers[:channel_count]
+                if channel
+            ]
+        if not starts or not ends:
+            return 0.0
+        sample_period = 1.0 / max(
+            1, int(getattr(self._config, "sample_rate_hz", 1000))
+        )
+        return min(
+            self._plot_window_seconds(),
+            max(0.0, (max(ends) - min(starts)) / 1_000_000_000.0)
+            + sample_period,
+        )
+
     def _plot_window_seconds(self) -> int:
         return max(
             1, min(120, int(getattr(self._config, "plot_window_seconds", 20)))
@@ -2459,10 +2493,16 @@ class MultiEmgManager:
         for spec, config, manager, status in zip(
             self._specs, self._manager_configs, self._managers, statuses
         ):
-            waveform, duration = manager.waveform_snapshot()
+            duration_query = getattr(manager, "waveform_duration_seconds", None)
+            if callable(duration_query):
+                duration = float(duration_query())
+            else:
+                # Compatibility for injected test/legacy managers. Production
+                # EmgManager uses the O(1) duration query above.
+                _waveform, duration = manager.waveform_snapshot()
             expected = self._expected_channels(config)
             rate = int(round(status.estimated_sample_rate_hz or 0.0))
-            if rate <= 0 and any(waveform):
+            if rate <= 0 and duration > 0.0:
                 rate = int(getattr(config, "sample_rate_hz", 0) or 0)
             for index in range(expected):
                 labels.append(
@@ -2470,7 +2510,7 @@ class MultiEmgManager:
                     else f"{spec.placement} EMG{index + 1}"
                 )
                 rates.append(rate)
-                durations.append(duration if index < len(waveform) else 0.0)
+                durations.append(duration if status.ble_connected else 0.0)
                 connected.append(bool(status.ble_connected))
         return tuple(labels), tuple(rates), tuple(durations), tuple(connected)
 

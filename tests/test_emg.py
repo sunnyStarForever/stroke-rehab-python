@@ -567,6 +567,8 @@ class EmgManagerTests(unittest.TestCase):
         self.assertFalse(config.strict_real_mode)
         self.assertEqual(config.plot_window_seconds, 20)
         self.assertEqual(config.plot_max_points, 1200)
+        self.assertEqual(config.ui_snapshot_hz, 4.0)
+        self.assertEqual(config.worker_cpu, 0)
         self.assertTrue(config.signal_filter_enabled)
         self.assertTrue(config.waveform_show_filtered)
         self.assertEqual(config.noise_threshold, 12.0)

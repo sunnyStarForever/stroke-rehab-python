@@ -98,11 +98,14 @@ class PoseConfig:
     detail_json_path: str = ""
     deploy_json_path: str = ""
     min_score: float = 0.15
-    max_pair_queue: int = 2
+    # Keep enough synchronized RGB-D pairs to absorb short scheduling bursts.
+    # Pose inference is decoupled from this queue, so this is a burst buffer,
+    # not an inference backlog.
+    max_pair_queue: int = 8
     pose_interval: int = 6
     enable_pose_reuse: bool = True
     enable_cpu_affinity: bool = True
-    sync_or_ui_cpu: int = 0
+    sync_or_ui_cpu: int = 2
     detector_cpu: int = 2
     pose_cpu: int = 3
     detector_interval: int = 30
@@ -249,6 +252,9 @@ class EmgConfig:
     # Rendering cap after peak-preserving downsampling; retention remains
     # governed by plot_window_seconds.
     plot_max_points: int = 1200
+    # Waveform drawing is UI-only; cache it so it never runs per skeleton frame.
+    ui_snapshot_hz: float = 4.0
+    worker_cpu: int = 0
     strict_real_mode: bool = False
     rpmsg_enabled: bool = True
     local_feature_fallback: bool = True

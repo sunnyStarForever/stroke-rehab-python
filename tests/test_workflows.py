@@ -43,6 +43,23 @@ class CourseRunnerWorkflowTests(unittest.TestCase):
         self.assertEqual(runner.state, RunnerState.IDLE)
         self.assertEqual(runner.current_action_index, -1)
 
+
+class PipelineConfigWorkflowTests(unittest.TestCase):
+    def test_legacy_two_frame_user_queue_cannot_override_six_frame_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user_config = Path(tmp) / "config.user.json"
+            user_config.write_text(
+                json.dumps({"pose": {"pose_interval": 6, "max_pair_queue": 2}}),
+                encoding="utf-8",
+            )
+            project_root = Path(__file__).resolve().parent.parent
+            with mock.patch.dict(
+                "os.environ", {"STROKE_USER_CONFIG": str(user_config)}
+            ):
+                config = load_pipeline_config(project_root)
+        self.assertEqual(config.pose.pose_interval, 6)
+        self.assertEqual(config.pose.max_pair_queue, 8)
+
     def test_pause_and_resume_preserve_rest_countdown(self):
         runner = CourseRunner()
         course = Course(
@@ -211,6 +228,50 @@ class PipelineWorkflowTests(unittest.TestCase):
         config.pose.enable_pose_reuse = False
         pipeline._infer_pose_full(bgr, None, 6)
         self.assertEqual(estimator.calls, 2)
+
+    def test_async_pose_inference_does_not_block_depth_frame_reuse(self):
+        config = PipelineConfig()
+        config.pose.enable_cpu_affinity = False
+        config.pose.pose_interval = 6
+        pipeline = SensorPipeline(config)
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowEstimator:
+            def infer(self, _image, box):
+                started.set()
+                release.wait(2.0)
+                points = [
+                    Keypoint2D(100 + i, 100 + i, 0.9, 0.9, True)
+                    for i in range(26)
+                ]
+                return PoseInferenceResult(points, box, True, 26, 0.9, 0.0, 250.0)
+
+        pipeline._pose_models_ready = True
+        pipeline._python_inference = True
+        pipeline._pose_estimator = SlowEstimator()
+        pipeline._running.set()
+        pose_worker = threading.Thread(
+            target=pipeline._pose_inference_loop, daemon=True)
+        pose_worker.start()
+        bgr = np.zeros((240, 320, 3), dtype=np.uint8)
+
+        before = time.monotonic()
+        pipeline._infer_pose_async(bgr, None, 6)
+        self.assertTrue(started.wait(1.0))
+        for _ in range(12):
+            pipeline._infer_pose_async(bgr, None, 6)
+        self.assertLess(time.monotonic() - before, 0.2)
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not pipeline._last_j2d:
+            pipeline._infer_pose_async(bgr, None, 6)
+            time.sleep(0.01)
+        pipeline._running.clear()
+        pose_worker.join(1.0)
+        self.assertEqual(len(pipeline._last_j2d), 22)
 
     def test_record_pairs_debug_rejects_untrusted_stub_depth(self):
         config = PipelineConfig()
@@ -386,7 +447,27 @@ class PipelineWorkflowTests(unittest.TestCase):
             self.assertIn("测试动作", content)
             self.assertIn("86.5", content)
             self.assertIn("查看动作报告", content)
-            self.assertIn('name="stroke-report-version" content="3"', content)
+            self.assertIn('name="stroke-report-version" content="4"', content)
+
+    def test_session_report_links_expected_action_report_before_file_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            expected = session / "actions" / "01_M8_test" / "report" / "offline_action_report.html"
+            (session / "course_summary.json").write_text(
+                json.dumps({
+                    "course_name": "链接测试",
+                    "actions": [{
+                        "action_id": "M8",
+                        "name_cn": "站立肩伸展",
+                        "report_path": str(expected),
+                    }],
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            report = Path(generate_session_report(str(session), str(session / "missing.csv")))
+            content = report.read_text(encoding="utf-8")
+            self.assertIn("查看动作报告", content)
+            self.assertIn(expected.resolve().as_uri(), content)
 
     def test_skeleton_report_fps_uses_timestamps_and_keeps_roi_reuse_frames(self):
         with tempfile.TemporaryDirectory() as tmp:

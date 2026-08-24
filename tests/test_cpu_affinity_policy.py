@@ -8,11 +8,11 @@ from rehab_engine import sensor_pipeline
 
 
 class CpuAffinityPolicyTests(unittest.TestCase):
-    def test_board_launcher_keeps_linux_control_plane_on_cpu0(self):
+    def test_board_launcher_uses_scheme_b_process_affinity(self):
         launcher = (Path(__file__).resolve().parent.parent / "run_board.sh").read_text(
             encoding="utf-8"
         )
-        self.assertIn("exec taskset -c 0", launcher)
+        self.assertIn("exec taskset -c 0,2,3", launcher)
         self.assertIn("STROKE_INFERENCE_CPUS=2,3", launcher)
         self.assertIn("OMP_PROC_BIND=false", launcher)
         self.assertIn("unset OMP_PLACES GOMP_CPU_AFFINITY", launcher)
@@ -25,6 +25,19 @@ class CpuAffinityPolicyTests(unittest.TestCase):
             self.assertIn("CPU_SET(2 + omp_get_thread_num()", source)
             self.assertIn("pthread_setaffinity_np", source)
 
+    def test_pipeline_worker_uses_cpu2(self):
+        config = PipelineConfig()
+        config.pose.enable_cpu_affinity = True
+        config.pose.sync_or_ui_cpu = 2
+        pipeline = SensorPipeline(config)
+        with patch.object(
+            sensor_pipeline._os, "sched_setaffinity", create=True
+        ) as setter, patch.object(
+            sensor_pipeline._os, "sched_getaffinity", return_value={2}, create=True
+        ):
+            pipeline._worker_loop()
+        setter.assert_called_once_with(0, {2})
+
     def test_inference_worker_uses_only_cpu2_and_cpu3(self):
         config = PipelineConfig()
         config.pose.enable_cpu_affinity = True
@@ -35,12 +48,12 @@ class CpuAffinityPolicyTests(unittest.TestCase):
         ) as setter, patch.object(
             sensor_pipeline._os, "sched_getaffinity", return_value={2, 3}, create=True
         ):
-            pipeline._worker_loop()
+            pipeline._pose_inference_loop()
         setter.assert_called_once_with(0, {2, 3})
 
     def test_cpu1_is_absent_from_all_application_roles(self):
         config = PipelineConfig()
-        self.assertEqual(config.pose.sync_or_ui_cpu, 0)
+        self.assertEqual(config.pose.sync_or_ui_cpu, 2)
         self.assertEqual(tuple(config.pose.inference_cpu_affinity), (2, 3))
         self.assertEqual(config.device.rgb_capture_cpu, 0)
         self.assertEqual(config.device.depth_capture_cpu, 0)

@@ -2,6 +2,7 @@ import threading
 import time
 import tempfile
 import unittest
+import subprocess
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -122,6 +123,55 @@ class ActionArtifactTests(unittest.TestCase):
             self.assertTrue(done.wait(60.0), "offline report timed out in test")
             self.assertFalse(errors, errors)
             self.assertTrue(ready and Path(ready[0]).exists(), ready)
+
+    def test_offline_runner_uses_arm_safe_default_timeout(self):
+        class SlowProcess:
+            def __init__(self):
+                self.timeouts = []
+                self.killed = False
+
+            def communicate(self, timeout=None):
+                self.timeouts.append(timeout)
+                if len(self.timeouts) == 1:
+                    raise subprocess.TimeoutExpired("offline-report", timeout)
+                return "", ""
+
+            def kill(self):
+                self.killed = True
+
+        runner = OfflineReportRunner()
+        process = SlowProcess()
+        errors = []
+        runner.on_error = errors.append
+        runner._generation = 1
+        runner._process = process
+        with patch.dict("os.environ", {}, clear=False):
+            runner._wait_for_report(process, 1, "unused")
+        self.assertEqual(process.timeouts[0], 180.0)
+        self.assertTrue(process.killed)
+        self.assertEqual(errors, ["Report generation timed out after 180 seconds"])
+
+    def test_offline_runner_accepts_completed_html_when_cli_ack_is_lost(self):
+        class LostAckProcess:
+            returncode = -1
+
+            def communicate(self, timeout=None):
+                return "", "[INFO] Matplotlib 中文字体使用: Noto Sans CJK SC"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            html_path = Path(tmp) / "offline_action_report.html"
+            html_path.write_text("x" * 2048, encoding="utf-8")
+            runner = OfflineReportRunner()
+            process = LostAckProcess()
+            ready = []
+            errors = []
+            runner.on_ready = ready.append
+            runner.on_error = errors.append
+            runner._generation = 1
+            runner._process = process
+            runner._wait_for_report(process, 1, tmp)
+            self.assertEqual(ready, [str(html_path.resolve())])
+            self.assertFalse(errors)
 
 
 class ScoreBridgeIntegrationTests(unittest.TestCase):

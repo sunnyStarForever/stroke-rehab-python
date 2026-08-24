@@ -14,6 +14,7 @@ import math
 import os
 import re
 import csv
+import shutil
 import subprocess
 import sys
 import threading
@@ -75,6 +76,30 @@ def _find_scoring_engine() -> Optional[Path]:
 def _normalize_action_id(action_id: str) -> Optional[str]:
     normalized = str(action_id).strip()
     return normalized if re.fullmatch(r"M(?:[1-9]|10)", normalized) else None
+
+
+def _score_server_command(
+    server_path: Path, action_id: str, skeleton_fps: float
+) -> List[str]:
+    """Build the real-time scorer command using scheme-B Linux placement."""
+    command = [
+        sys.executable,
+        "-u",
+        str(server_path),
+        "--action",
+        action_id,
+        "--fs",
+        str(skeleton_fps),
+    ]
+    if not sys.platform.startswith("linux"):
+        return command
+
+    taskset = shutil.which("taskset")
+    nice = shutil.which("nice")
+    if taskset is None or nice is None:
+        missing = "taskset" if taskset is None else "nice"
+        raise RuntimeError(f"{missing} is required for score-server CPU policy")
+    return [taskset, "-c", "0,2", nice, "-n", "5", *command]
 
 
 def _invalid_action_message(action_id: str) -> str:
@@ -301,9 +326,9 @@ class ScoreBridge:
         server_path = engine_dir / "score_server.py"
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-u", str(server_path),
-                 "--action", normalized_action_id,
-                 "--fs", str(skeleton_fps)],
+                _score_server_command(
+                    server_path, normalized_action_id, skeleton_fps
+                ),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -623,6 +648,18 @@ class OfflineReportRunner:
             "--out", output_path,
             "--fs", str(fs),
         ]
+        # The report is plot-heavy but gains nothing from BLAS/NumExpr fan-out.
+        # On the three-core board those helper pools compete with Qt and can make
+        # the CLI terminate before its final JSON acknowledgement is flushed.
+        report_env = os.environ.copy()
+        report_env.update({
+            "MPLBACKEND": "Agg",
+            "NUMEXPR_MAX_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        })
         try:
             process = subprocess.Popen(
                 cmd,
@@ -632,6 +669,7 @@ class OfflineReportRunner:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=report_env,
             )
             with self._lock:
                 self._generation += 1
@@ -665,12 +703,20 @@ class OfflineReportRunner:
     def _wait_for_report(
         self, process: subprocess.Popen, generation: int, output_path: str
     ) -> None:
+        timeout_seconds = max(
+            10.0,
+            float(os.environ.get("STROKE_REHAB_REPORT_TIMEOUT_SECONDS", "180")),
+        )
         try:
-            stdout, stderr = process.communicate(timeout=60)
+            stdout, stderr = process.communicate(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             process.kill()
             process.communicate()
-            self._emit_if_current(generation, False, "Report generation timed out")
+            self._emit_if_current(
+                generation,
+                False,
+                f"Report generation timed out after {timeout_seconds:g} seconds",
+            )
             return
         with self._lock:
             current = generation == self._generation and self._process is process
@@ -687,13 +733,29 @@ class OfflineReportRunner:
             if isinstance(candidate, dict):
                 result = candidate
                 break
-        if process.returncode == 0 and result.get("ok", False):
-            html_path = result.get("html_path") or result.get("output") or output_path
+        artifact_path = self._existing_report_path(output_path, result)
+        if artifact_path and (
+            (process.returncode == 0 and result.get("ok", False)) or not result
+        ):
             if self.on_ready:
-                self.on_ready(str(html_path))
+                self.on_ready(str(artifact_path))
             return
         message = result.get("error") or result.get("message") or (stderr or "")[-1000:]
         self._emit_error(message or "Report generation failed")
+
+    @staticmethod
+    def _existing_report_path(output_path: str, result: dict) -> Optional[Path]:
+        """Return a completed report artifact even if the CLI JSON was lost."""
+        reported = result.get("html_path") or result.get("output")
+        candidate = Path(str(reported)) if reported else Path(output_path)
+        if candidate.suffix.lower() not in {".html", ".htm"}:
+            candidate = candidate / "offline_action_report.html"
+        try:
+            if candidate.is_file() and candidate.stat().st_size >= 1024:
+                return candidate.resolve()
+        except OSError:
+            pass
+        return None
 
     def _emit_if_current(self, generation: int, ok: bool, message: str) -> None:
         with self._lock:

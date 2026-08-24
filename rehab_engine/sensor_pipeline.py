@@ -91,6 +91,11 @@ class SensorPipeline:
             maxsize=max(1, int(self._config.pose.max_pair_queue))
         )
         self._worker_thread: Optional[threading.Thread] = None
+        self._pose_thread: Optional[threading.Thread] = None
+        self._pose_request_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._pose_result_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._pose_inflight = False
+        self._pose_frames_since_submit = 0
         self._running = threading.Event()
         self._accept_frames = threading.Event()
         self._stopping = threading.Event()
@@ -124,6 +129,9 @@ class SensorPipeline:
         self._pair_recorder = PairDebugRecorder()
         self._emg = MultiEmgManager(self._config.emg)
         self._emg.set_on_status(lambda status: self._emit_status(status.message))
+        self._emg_snapshot_lock = threading.Lock()
+        self._emg_snapshot_next = 0.0
+        self._emg_snapshot_cache = ([], 0.0, [], [], [], [], False)
 
         self._recording = False
         self._recording_paused = False
@@ -255,11 +263,9 @@ class SensorPipeline:
         (status, sample_rate_hz, rms, zcr, cv, fatigue,
          envelope, state) = self._tick_emg()
         runtime_status = self._emg.runtime_status()
-        waveform, waveform_duration = self._emg.waveform_snapshot()
-        (channel_labels, channel_rates, channel_durations,
-         channel_connected) = self._emg_waveform_metadata(
-            waveform, waveform_duration, sample_rate_hz
-        )
+        (waveform, waveform_duration, channel_labels, channel_rates,
+         channel_durations, channel_connected,
+         waveform_filtered) = self._emg_ui_snapshot(sample_rate_hz)
         return PreviewFrame(
             seq=int(runtime_status.raw_samples),
             host_ts_ns=time.monotonic_ns(),
@@ -271,12 +277,12 @@ class SensorPipeline:
             emg_fatigue_index=fatigue,
             emg_envelope_mean=envelope,
             emg_state=state,
-            emg_waveform=[list(values) for values in waveform],
+            emg_waveform=waveform,
             emg_channel_labels=list(channel_labels),
             emg_sample_rates_hz=list(channel_rates),
             emg_waveform_durations_seconds=list(channel_durations),
             emg_channel_connected=list(channel_connected),
-            emg_waveform_filtered=self._emg_waveform_is_filtered(),
+            emg_waveform_filtered=waveform_filtered,
             emg_plot_window_seconds=float(
                 getattr(self._config.emg, "plot_window_seconds", 20)
             ),
@@ -313,6 +319,9 @@ class SensorPipeline:
         self._emit_status(f"Pipeline starting ({mode_label} mode)...")
         self._start_done.clear()
         self._drain_pair_queue()
+        self._drain_pose_queues()
+        self._pose_inflight = False
+        self._pose_frames_since_submit = 0
         self._reset_performance_counters()
         self._ema_filter.reset()
         self._smoother.reset()
@@ -333,6 +342,12 @@ class SensorPipeline:
             self._emit_status("WARNING: RGB-D pair debug recorder failed to start")
         self._accept_frames.set()
         self._running.set()
+        self._pose_thread = threading.Thread(
+            target=self._pose_inference_loop,
+            name="pose-inference",
+            daemon=True,
+        )
+        self._pose_thread.start()
         self._worker_thread = threading.Thread(
             target=self._worker_loop, name="pipeline-worker", daemon=True)
         self._worker_thread.start()
@@ -344,6 +359,8 @@ class SensorPipeline:
                 self._running.clear()
                 if self._worker_thread and self._worker_thread.is_alive():
                     self._worker_thread.join(timeout=1.0)
+                if self._pose_thread and self._pose_thread.is_alive():
+                    self._pose_thread.join(timeout=5.0)
                 self._pair_recorder.stop()
                 self._start_done.set()
                 return False
@@ -361,6 +378,8 @@ class SensorPipeline:
                 self._camera_error = str(exc)
             if self._worker_thread and self._worker_thread.is_alive():
                 self._worker_thread.join(timeout=1.0)
+            if self._pose_thread and self._pose_thread.is_alive():
+                self._pose_thread.join(timeout=5.0)
             self._pair_recorder.stop()
             self._camera_status = "error"
             self._camera_error = self._emg.runtime_status().message
@@ -418,6 +437,13 @@ class SensorPipeline:
             if worker.is_alive():
                 errors.append("pipeline worker did not exit within 5 seconds")
 
+        pose_worker = self._pose_thread
+        if (pose_worker and pose_worker is not threading.current_thread()
+                and pose_worker.is_alive()):
+            pose_worker.join(timeout=10.0)
+            if pose_worker.is_alive():
+                errors.append("pose inference worker did not exit within 10 seconds")
+
         try:
             self._close_pose_models()
         except Exception as exc:
@@ -432,6 +458,9 @@ class SensorPipeline:
         self._pair_recorder.stop()
 
         self._worker_thread = None
+        self._pose_thread = None
+        self._drain_pose_queues()
+        self._pose_inflight = False
         self._ema_filter.reset()
         self._smoother.reset()
         self._last_pose_time = 0.0
@@ -460,6 +489,14 @@ class SensorPipeline:
                 self._pair_queue.get_nowait()
         except queue.Empty:
             pass
+
+    def _drain_pose_queues(self) -> None:
+        for pending in (self._pose_request_queue, self._pose_result_queue):
+            try:
+                while True:
+                    pending.get_nowait()
+            except queue.Empty:
+                pass
 
     def _enqueue_pair(self, pair: dict) -> None:
         """Keep the newest pairs, matching the original bounded deque."""
@@ -1065,23 +1102,14 @@ class SensorPipeline:
     def _worker_loop(self):
         if self._config.pose.enable_cpu_affinity and hasattr(_os, "sched_setaffinity"):
             try:
-                cpus = {
-                    int(cpu) for cpu in getattr(
-                        self._config.pose, "inference_cpu_affinity", (2, 3)
-                    )
-                }
-                if cpus != {2, 3}:
-                    raise RuntimeError(f"inference affinity must be CPU2-3, got {sorted(cpus)}")
+                cpus = {int(getattr(self._config.pose, "sync_or_ui_cpu", 0))}
                 _os.sched_setaffinity(0, cpus)
                 effective = set(_os.sched_getaffinity(0))
                 if effective != cpus:
                     raise RuntimeError(f"effective affinity is {sorted(effective)}")
-                logger.info("bind pose/NCNN inference worker to CPU2-3")
+                logger.info(f"bind pipeline worker to CPU{next(iter(cpus))}")
             except (OSError, ValueError, RuntimeError) as exc:
-                if bool(getattr(self._config.pose, "strict_inference_affinity", True)):
-                    logger.error(f"strict inference affinity failed: {exc}")
-                    return
-                logger.warn(f"bind thread pose_worker failed: {exc}")
+                logger.warn(f"bind pipeline worker failed: {exc}")
         pose_interval = max(1, self._config.pose.pose_interval)
         while self._running.is_set():
             try: pair = self._pair_queue.get(timeout=0.1)
@@ -1092,13 +1120,10 @@ class SensorPipeline:
              emg_cv, emg_fatigue, emg_envelope, emg_state) = self._tick_emg(
                 int(pair.get("ts", 0))
             )
-            emg_waveform, emg_waveform_duration = self._emg.waveform_snapshot()
-            (emg_channel_labels, emg_sample_rates_hz,
-             emg_waveform_durations, emg_channel_connected) = (
-                self._emg_waveform_metadata(
-                    emg_waveform, emg_waveform_duration, emg_sample_rate_hz
-                )
-            )
+            (emg_waveform, emg_waveform_duration, emg_channel_labels,
+             emg_sample_rates_hz, emg_waveform_durations,
+             emg_channel_connected,
+             emg_waveform_filtered) = self._emg_ui_snapshot(emg_sample_rate_hz)
             depth_is_hardware = not bool(pair.get("mock"))
 
             if pair.get("mock"):
@@ -1120,9 +1145,15 @@ class SensorPipeline:
                     except Exception:
                         rgb_image = None
                 depth_image = self._align_depth(depth_raw, depth_unit_to_meter)
-                pose_2d, pose_3d, bbox, pose_ms, yolo_ms = \
-                    self._infer_pose_full(
-                        bgr_image, depth_image, pose_interval, depth_unit_to_meter)
+                if self._config.pose.enable_pose_reuse:
+                    pose_2d, pose_3d, bbox, pose_ms, yolo_ms = \
+                        self._infer_pose_async(
+                            bgr_image, depth_image, pose_interval,
+                            depth_unit_to_meter)
+                else:
+                    pose_2d, pose_3d, bbox, pose_ms, yolo_ms = \
+                        self._infer_pose_full(
+                            bgr_image, depth_image, 1, depth_unit_to_meter)
 
             # Stub/synthetic depth remains useful for exercising the RGB/UI
             # loop, but it must never reach any depth-dependent consumer.
@@ -1241,14 +1272,12 @@ class SensorPipeline:
                 emg_fatigue=emg_fatigue,
                 emg_envelope=emg_envelope,
                 emg_state=emg_state,
-                emg_waveform=[
-                    list(values) for values in emg_waveform
-                ],
-                emg_channel_labels=list(emg_channel_labels),
-                emg_sample_rates_hz=list(emg_sample_rates_hz),
-                emg_waveform_durations_seconds=list(emg_waveform_durations),
-                emg_channel_connected=list(emg_channel_connected),
-                emg_waveform_filtered=self._emg_waveform_is_filtered(),
+                emg_waveform=emg_waveform,
+                emg_channel_labels=emg_channel_labels,
+                emg_sample_rates_hz=emg_sample_rates_hz,
+                emg_waveform_durations_seconds=emg_waveform_durations,
+                emg_channel_connected=emg_channel_connected,
+                emg_waveform_filtered=emg_waveform_filtered,
                 emg_plot_window_seconds=float(
                     getattr(self._config.emg, "plot_window_seconds", 20)
                 ),
@@ -1315,7 +1344,7 @@ class SensorPipeline:
             self._software_aligner = SoftwareRegistrationAligner(
                 load_registration_calibration(self._calibration_path())
             )
-        return self._software_aligner.align(
+        return self._software_aligner.align_realtime(
             depth_image,
             (self._config.device.rgb_width, self._config.device.rgb_height),
             depth_unit_to_meter,
@@ -1345,10 +1374,129 @@ class SensorPipeline:
                     time.monotonic_ns(), depth_unit_to_meter)
             return self._last_j2d, self._last_j3d, self._last_bbox, 0.0, 0.0
 
-        # ── Run full ONNX inference ──
-        j2d, j3d = [], []
-        bbox = None; pose_ms = 0.0; yolo_ms = 0.0
+        j2d, bbox, pose_ms, yolo_ms, model_loaded = self._run_pose_2d(bgr)
+        if not model_loaded:
+            return self._last_j2d, self._last_j3d, self._last_bbox, 0.0, 0.0
 
+        j3d = self._lift_pose_to_3d(
+            j2d, depth_image, bbox, time.monotonic_ns(), depth_unit_to_meter)
+
+        # ── Cache for skipped frames ──
+        self._pose_count += 1; self._pose_since_last += 1
+        if any(point[3] for point in j2d):
+            self._last_j2d, self._last_j3d, self._last_bbox = j2d, j3d, bbox
+        else:
+            self._last_j2d = self._last_j3d = []
+            self._last_bbox = None
+            self._ema_filter.reset()
+            self._smoother.reset()
+        return j2d, j3d, bbox, pose_ms, yolo_ms
+
+    def _pose_inference_loop(self) -> None:
+        """Run expensive 2D inference without blocking RGB-D/depth processing."""
+        if self._config.pose.enable_cpu_affinity and hasattr(_os, "sched_setaffinity"):
+            try:
+                cpus = {
+                    int(cpu) for cpu in getattr(
+                        self._config.pose, "inference_cpu_affinity", (2, 3)
+                    )
+                }
+                if cpus != {2, 3}:
+                    raise RuntimeError(
+                        f"inference affinity must be CPU2-3, got {sorted(cpus)}")
+                _os.sched_setaffinity(0, cpus)
+                effective = set(_os.sched_getaffinity(0))
+                if effective != cpus:
+                    raise RuntimeError(f"effective affinity is {sorted(effective)}")
+                logger.info("bind pose/NCNN inference worker to CPU2-3")
+            except (OSError, ValueError, RuntimeError) as exc:
+                if bool(getattr(self._config.pose, "strict_inference_affinity", True)):
+                    logger.error(f"strict inference affinity failed: {exc}")
+                    return
+                logger.warn(f"bind pose inference worker failed: {exc}")
+
+        while self._running.is_set():
+            try:
+                bgr = self._pose_request_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            result = self._run_pose_2d(bgr)
+            if not self._running.is_set():
+                break
+            try:
+                self._pose_result_queue.put_nowait(result)
+            except queue.Full:
+                try:
+                    self._pose_result_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._pose_result_queue.put_nowait(result)
+                except queue.Full:
+                    pass
+
+    def _infer_pose_async(
+        self, bgr, depth_image, pose_interval,
+        depth_unit_to_meter: float = 0.001,
+    ):
+        """Reuse the latest 2D pose while sampling every current depth frame."""
+        pose_ms = 0.0
+        yolo_ms = 0.0
+        self._pose_frames_since_submit += 1
+
+        try:
+            j2d, bbox, pose_ms, yolo_ms, model_loaded = \
+                self._pose_result_queue.get_nowait()
+        except queue.Empty:
+            model_loaded = False
+        else:
+            self._pose_inflight = False
+            if model_loaded:
+                self._pose_count += 1
+                self._pose_since_last += 1
+                if any(point[3] for point in j2d):
+                    self._last_j2d = j2d
+                    self._last_bbox = bbox
+                else:
+                    self._last_j2d = self._last_j3d = []
+                    self._last_bbox = None
+                    self._ema_filter.reset()
+                    self._smoother.reset()
+
+        interval = max(1, int(pose_interval))
+        should_submit = (
+            bgr is not None
+            and self._pose_models_ready
+            and not self._pose_inflight
+            and (not self._last_j2d or self._pose_frames_since_submit >= interval)
+        )
+        if should_submit:
+            try:
+                request = bgr.copy() if hasattr(bgr, "copy") else bgr
+                self._pose_request_queue.put_nowait(request)
+            except queue.Full:
+                pass
+            else:
+                self._pose_inflight = True
+                self._pose_frames_since_submit = 0
+
+        if self._last_j2d and depth_image is not None:
+            self._last_j3d = self._lift_pose_to_3d(
+                self._last_j2d,
+                depth_image,
+                self._last_bbox,
+                time.monotonic_ns(),
+                depth_unit_to_meter,
+            )
+        return self._last_j2d, self._last_j3d, self._last_bbox, pose_ms, yolo_ms
+
+    def _run_pose_2d(self, bgr):
+        """Run one detector/pose pass and return only its 2D result."""
+        if bgr is None or not self._pose_models_ready:
+            return [], None, 0.0, 0.0, False
+        bbox = None
+        pose_ms = 0.0
+        yolo_ms = 0.0
         try:
             if self._python_inference:
                 t0 = time.monotonic()
@@ -1369,20 +1517,20 @@ class SensorPipeline:
                 if self._roi_tracker is not None:
                     self._roi_tracker.update_from_pose(result.used_box, result.keypoints)
                 if not result.model_loaded:
-                    return self._last_j2d, self._last_j3d, self._last_bbox, pose_ms, yolo_ms
+                    return [], None, pose_ms, yolo_ms, False
                 rehab_points = map_halpe26_to_rehab22(result.keypoints)
                 used = result.used_box
                 if used.valid:
                     bbox = (
                         used.x, used.y, used.w, used.h, True,
-                        self._roi_tracker.debug_state if self._roi_tracker else "full_fallback",
+                        self._roi_tracker.debug_state
+                        if self._roi_tracker else "full_fallback",
                     )
             else:
                 t0 = time.monotonic()
                 box = (
                     self._person_detector.detect_largest_person_bgr(bgr)
-                    if self._person_detector
-                    else None
+                    if self._person_detector else None
                 )
                 yolo_ms = (time.monotonic() - t0) * 1000.0
                 t1 = time.monotonic()
@@ -1394,7 +1542,7 @@ class SensorPipeline:
                 result = self._pose_estimator.infer_bgr(bgr)
                 pose_ms = (time.monotonic() - t1) * 1000.0
                 if result is None or not result.model_loaded:
-                    return self._last_j2d, self._last_j3d, self._last_bbox, pose_ms, yolo_ms
+                    return [], None, pose_ms, yolo_ms, False
                 rehab_points = self._halpe_mapper.map(result.keypoints)
                 used = result.used_box
                 if used.valid:
@@ -1402,24 +1550,10 @@ class SensorPipeline:
 
             rehab2d = make_rehab22_joints(rehab_points, self._config.pose.min_score)
             j2d = [(p.x, p.y, p.score, p.valid) for p in rehab2d]
-            j3d = self._lift_pose_to_3d(
-                rehab2d, depth_image, bbox, time.monotonic_ns(),
-                depth_unit_to_meter)
-
-        except Exception as e:
-            logger.warn(f"Pose inference error: {e}")
-            return self._last_j2d, self._last_j3d, self._last_bbox, 0.0, 0.0
-
-        # ── Cache for skipped frames ──
-        self._pose_count += 1; self._pose_since_last += 1
-        if any(point[3] for point in j2d):
-            self._last_j2d, self._last_j3d, self._last_bbox = j2d, j3d, bbox
-        else:
-            self._last_j2d = self._last_j3d = []
-            self._last_bbox = None
-            self._ema_filter.reset()
-            self._smoother.reset()
-        return j2d, j3d, bbox, pose_ms, yolo_ms
+            return j2d, bbox, pose_ms, yolo_ms, True
+        except Exception as exc:
+            logger.warn(f"Pose inference error: {exc}")
+            return [], None, 0.0, 0.0, False
 
     def _lift_pose_to_3d(
         self, points, depth_image, bbox, timestamp_ns,
@@ -1555,6 +1689,32 @@ class SensorPipeline:
         durations = tuple(float(duration or 0.0) for _ in range(count))
         connected = tuple(bool(self._emg.runtime_status().ble_connected) for _ in range(count))
         return labels, rates, durations, connected
+
+    def _emg_ui_snapshot(self, sample_rate_hz: int):
+        """Cache expensive waveform downsampling independently of RGB-D FPS."""
+        now = time.monotonic()
+        with self._emg_snapshot_lock:
+            if now < self._emg_snapshot_next:
+                return self._emg_snapshot_cache
+            waveform, duration = self._emg.waveform_snapshot()
+            labels, rates, durations, connected = self._emg_waveform_metadata(
+                waveform, duration, sample_rate_hz
+            )
+            cache = (
+                [list(values) for values in waveform],
+                float(duration),
+                list(labels),
+                list(rates),
+                list(durations),
+                list(connected),
+                self._emg_waveform_is_filtered(),
+            )
+            refresh_hz = max(
+                1.0, float(getattr(self._config.emg, "ui_snapshot_hz", 4.0))
+            )
+            self._emg_snapshot_cache = cache
+            self._emg_snapshot_next = now + 1.0 / refresh_hz
+            return cache
 
     def _emg_waveform_is_filtered(self) -> bool:
         query = getattr(self._emg, "waveform_is_filtered", None)

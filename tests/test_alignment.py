@@ -60,6 +60,22 @@ class SoftwareRegistrationTests(unittest.TestCase):
         aligned = SoftwareRegistrationAligner(None).align(depth, (2, 2))
         np.testing.assert_array_equal(aligned, np.full((2, 2), 500, dtype=np.uint16))
 
+    def test_realtime_identity_calibration_preserves_depth_pixels(self):
+        depth = np.array([[1000, 0], [0, 1500]], dtype=np.uint16)
+        aligned = SoftwareRegistrationAligner(_calibration()).align_realtime(
+            depth, (2, 2))
+        np.testing.assert_array_equal(aligned, depth)
+
+    def test_realtime_inverse_map_applies_metric_translation(self):
+        calibration = _calibration(
+            depth_fx=100, rgb_fx=100, translation=(10, 0, 0), unit="mm"
+        )
+        depth = np.zeros((3, 3), dtype=np.uint16)
+        depth[1, 0] = 1000
+        aligned = SoftwareRegistrationAligner(calibration).align_realtime(
+            depth, (3, 3))
+        self.assertEqual(aligned[1, 1], 1000)
+
     def test_shipped_calibration_loads_uppercase_keys_and_explicit_mm_unit(self):
         path = Path(__file__).resolve().parent / "configs" / "calibration.yaml"
         calibration = load_calibration(str(path))

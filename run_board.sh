@@ -16,15 +16,15 @@ command -v taskset >/dev/null 2>&1 || { echo "taskset is required for the board 
 export OMP_NUM_THREADS=2
 export OMP_THREAD_LIMIT=2
 # The NCNN bridges pin their two OpenMP team members explicitly to CPU2/CPU3.
-# Disable libgomp's process-global placement policy so it cannot rebind those
-# threads to the CPU0 affinity inherited by the control plane.
+# Disable libgomp's process-global placement policy so it cannot override the
+# explicit CPU2/CPU3 placement performed by the NCNN bridges.
 export OMP_PROC_BIND=false
 unset OMP_PLACES GOMP_CPU_AFFINITY
 export STROKE_DETECTOR_BACKEND=ncnn
 export STROKE_POSE_BACKEND="${STROKE_POSE_BACKEND:-ncnn}"
 export STROKE_INFERENCE_CPUS=2,3
-# CPU0 owns the Linux control plane: Qt/UI, RGB-D capture/sync, scoring and
-# recording.  The pipeline inference worker expands only its own affinity to
-# CPU2-3 before entering NCNN.  CPU1 is reserved for the small-core EMG path
-# and must not be included in any Linux application affinity mask.
-exec taskset -c 0 "$PYTHON_BIN" main.py "$@"
+# Throughput-first policy (scheme B): the general process may use every Linux
+# application core.  Capture threads are pinned to CPU0 by the native camera
+# configuration, the depth/3D worker is pinned to CPU2, and NCNN uses CPU2-3.
+# CPU1 is reserved for the small-core EMG path and must not be included here.
+exec taskset -c 0,2,3 "$PYTHON_BIN" main.py "$@"

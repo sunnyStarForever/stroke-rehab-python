@@ -44,6 +44,10 @@ raw_chunk_samples: 25
 window_size: 200
 plot_window_seconds: 20
 plot_max_points: 1200
+# Keep BLE parsing on the small core and refresh the expensive waveform view
+# at a human-visible rate instead of once per RGB-D frame.
+worker_cpu: 0
+ui_snapshot_hz: 4.0
 strict_real_mode: false
 rpmsg_enabled: true
 local_feature_fallback: true
